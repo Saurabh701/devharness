@@ -1,0 +1,63 @@
+{
+  "name": "devharness",
+  "version": "0.1.0",
+  "description": "A local-first CLI for managing multiple AI coding agent accounts, development sessions, and persistent project context.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "devharness": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node scripts/postbuild.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "security:check": "node scripts/secret-scan.mjs && npm audit --audit-level=high",
+    "check": "npm run typecheck && npm run lint && npm test && npm run build",
+    "prepack": "npm run build"
+  },
+  "keywords": [
+    "claude-code",
+    "cli",
+    "ai",
+    "developer-tools",
+    "local-first",
+    "worktree",
+    "handoff"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/USERNAME/devharness.git"
+  },
+  "dependencies": {
+    "commander": "^15.1.0",
+    "ink": "^8.0.0",
+    "react": "^19.3.1",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "ink-testing-library": "^4.0.0",
+    "prettier": "^3.10.3",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.75.0",
+    "vitest": "^5.1.2"
+  }
+}

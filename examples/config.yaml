@@ -1,0 +1,42 @@
+# Example ~/.devharness/config.yaml. `devharness init` writes a default for you;
+# use the CLI (account add, security mode, ...) rather than editing by hand.
+# Hand edits are allowed but are reported by `devharness security verify`,
+# and STRICT mode blocks sessions until you run `devharness security baseline`.
+version: 1
+
+accounts:
+  - id: personal
+    name: Personal Claude Account
+    provider: claude-code
+    priority: 1
+    enabled: true
+
+  - id: secondary
+    name: Secondary Claude Account
+    provider: claude-code
+    priority: 2
+    enabled: true
+
+preferences:
+  default_account: personal
+  current_project: null
+  selection_mode: manual # the only accepted value
+  shared_context: true # point new sessions at .devharness/ context
+  preserve_sessions: true # the only accepted value
+  auto_switch_on_usage_limit: false # the only accepted value
+
+security:
+  mode: strict # strict | standard
+  canary_detection: true # required in strict
+  integrity_monitoring: true # cannot be disabled
+  audit_logging: true # cannot be disabled
+  restricted_environment: true # required in strict
+  env_passthrough: [] # extra env var names for the agent (secret-like names refused in strict)
+
+providers:
+  claude_code:
+    executable: null # absolute path, or null to find `claude` on PATH
+
+storage:
+  directory: ~/.devharness
+  database: data/devharness.db
