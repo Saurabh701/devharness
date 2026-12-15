@@ -7,12 +7,12 @@
  * block new sessions for the affected project (or all projects when the event
  * is not attributable to one).
  */
-import { copyFileSync, existsSync, lstatSync } from 'node:fs';
+
 import { join, basename } from 'node:path';
 import type { Database } from '../database/sqlite.js';
 import type { Row } from '../database/db.js';
 import type { AuditLog } from './audit.js';
-import { ensurePrivateDir, writeFileAtomic } from './fs-safe.js';
+import { ensurePrivateDir, readBufferNoFollow, writeFileAtomic } from './fs-safe.js';
 import { redact, redactValue } from './redact.js';
 import { nowIso, shortId } from '../util/ids.js';
 
@@ -87,8 +87,13 @@ export class SecurityEvents {
       ensurePrivateDir(evidenceDir);
       for (const f of input.evidenceFiles ?? []) {
         try {
-          if (existsSync(f) && lstatSync(f).isFile())
-            copyFileSync(f, join(evidenceDir, `copy-${basename(f)}`));
+          // Read through a no-follow descriptor: a symlink swapped in after
+          // detection cannot redirect the copy to another file.
+          const data = readBufferNoFollow(f, 10 * 1024 * 1024);
+          writeFileAtomic(
+            join(evidenceDir, `copy-${basename(f).replace(/[^a-zA-Z0-9._-]/g, '_')}`),
+            data,
+          );
         } catch {
           /* best effort; recorded below */
         }
@@ -149,8 +154,21 @@ export class SecurityEvents {
   /** Open events that block a new session for this project. */
   blockingFor(projectId: string): SecurityEvent[] {
     return this.list({ openOnly: true, limit: 1000 }).filter(
-      (e) => isBlocking(e) && (e.projectId === null || e.projectId === projectId),
+      // Critical events (e.g. a canary marker seen anywhere) block every project.
+      (e) =>
+        isBlocking(e) &&
+        (e.projectId === null || e.projectId === projectId || e.severity === 'critical'),
     );
+  }
+
+  /** Has an event with this type and key ever been recorded (any status)? */
+  hasAny(type: string, key: string): boolean {
+    const r = this.db
+      .prepare(
+        "SELECT 1 FROM security_events WHERE type = ? AND json_extract(details_json, '$.key') = ? LIMIT 1",
+      )
+      .get(type, key);
+    return !!r;
   }
 
   /** Has an equivalent open event already been raised? Prevents alert floods. */

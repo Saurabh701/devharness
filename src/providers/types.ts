@@ -46,7 +46,9 @@ export interface AgentProvider {
   logoutArgs(): string[];
   authStatus(exe: string, env: Record<string, string>): Promise<SafeAuthStatus>;
   sessionArgs(launch: SessionLaunch): string[];
-  findTranscript(profileDir: string, nativeSessionId: string): string | null;
+  findTranscript(profileDir: string, nativeSessionId: string, cwd?: string): string | null;
+  transcriptFiles(profileDir: string, nativeSessionId: string, cwd?: string): string[];
+  executableSettingsDigest(profileDir: string): { digest: string; keys: string[] } | null;
   /** Repository files that can change agent behaviour (hooks, permissions, MCP). */
   projectSettingsFiles(cwd: string): string[];
   /** Heuristic: did the session end on a usage-limit message? Report-only. */

@@ -2,11 +2,11 @@ import { readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { Command } from 'commander';
 import { action, json, yesOpt, type CliContext } from '../shared.js';
-import { paint, requireConfirm, table, type IO } from '../io.js';
+import { paint, requireConfirm, table, untrusted, type IO } from '../io.js';
 import { SecurityService, type SecurityStatus } from '../../security/service.js';
 import { SecurityModeSchema } from '../../config/schema.js';
 import { writeFileAtomic } from '../../security/fs-safe.js';
-import { notFound, usageError } from '../../util/errors.js';
+import { notFound, securityBlocked, usageError } from '../../util/errors.js';
 import type { SecurityEvent } from '../../security/events.js';
 
 function summarizeFindings(s: SecurityStatus): string {
@@ -70,11 +70,11 @@ function printEvent(io: IO, e: SecurityEvent): void {
     ),
   );
   io.out(`  When:      ${e.ts}`);
-  io.out(`  Summary:   ${e.summary}`);
+  io.out(`  Summary:   ${untrusted(e.summary)}`);
   io.out(
     `  Project:   ${e.projectId ?? '-'}   Session: ${e.sessionId ?? '-'}   Account: ${e.accountId ?? '-'}`,
   );
-  io.out(`  Status:    ${e.status}${e.resolution ? ` (${e.resolution})` : ''}`);
+  io.out(`  Status:    ${e.status}${e.resolution ? ` (${untrusted(e.resolution)})` : ''}`);
   if (e.evidenceDir) {
     let files: string[] = [];
     try {
@@ -84,7 +84,7 @@ function printEvent(io: IO, e: SecurityEvent): void {
     }
     io.out(`  Evidence:  ${e.evidenceDir} (${files.join(', ') || 'empty'})`);
   }
-  io.out(`  Details:   ${JSON.stringify(e.details)}`);
+  io.out(`  Details:   ${untrusted(JSON.stringify(e.details))}`);
   if (e.status === 'open') {
     io.out('  Investigation checklist:');
     if (e.type.startsWith('canary.marker'))
@@ -244,7 +244,7 @@ export function registerSecurity(program: Command, ctx: CliContext): void {
               e.status,
               e.type,
               e.projectId ?? '-',
-              e.summary.slice(0, 80),
+              untrusted(e.summary.slice(0, 80)),
             ]),
             ['ID', 'TIME', 'SEVERITY', 'STATUS', 'TYPE', 'PROJECT', 'SUMMARY'],
           ),
@@ -286,12 +286,24 @@ export function registerSecurity(program: Command, ctx: CliContext): void {
         if (opts.resume && opts.terminate)
           throw usageError('Choose --resume or --terminate, not both.');
         printEvent(io, e);
+        const decision = opts.terminate ? 'terminate' : 'resume';
+        // In STRICT a paused agent can only be resumed at its own terminal (typed
+        // "resume"), never by a command an agent could run from elsewhere.
+        if (decision === 'resume' && app.strict && e.sessionId) {
+          const row = app.db
+            .prepare('SELECT status FROM sessions WHERE id = ?')
+            .get(e.sessionId) as { status?: string } | undefined;
+          if (row?.status === 'paused')
+            throw securityBlocked(
+              `Session ${e.sessionId} is paused by this event. In STRICT mode it can only be resumed at its own terminal.`,
+              `Type "resume" in that terminal, or terminate it from here: devharness security events ack ${id} --terminate`,
+            );
+        }
         await requireConfirm(io, `Acknowledge ${id}?`, {
           assumeYes: opts.yes,
           sensitive: app.strict,
           typed: id,
         });
-        const decision = opts.terminate ? 'terminate' : 'resume';
         app.events.acknowledge(id, `${decision}${opts.note ? `: ${opts.note}` : ''}`);
         io.out(
           `Acknowledged ${id} (${decision}). Evidence is preserved${e.evidenceDir ? ` in ${e.evidenceDir}` : ''}.`,
@@ -348,7 +360,6 @@ export function registerSecurity(program: Command, ctx: CliContext): void {
           { mode: parsed.data },
         );
         if (parsed.data === 'strict') new SecurityService(app).ensureCanaries();
-        app.rebaseline();
         io.out(`Security mode: ${parsed.data.toUpperCase()}`);
       }),
     );

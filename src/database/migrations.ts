@@ -144,4 +144,11 @@ CREATE TABLE canaries (
 );
 `,
   },
+  {
+    // Context files that already existed when DevHarness first saw a project
+    // came with the repository; they are reported as such until edited through
+    // DevHarness.
+    version: 2,
+    sql: `ALTER TABLE context_files ADD COLUMN origin TEXT NOT NULL DEFAULT 'devharness';`,
+  },
 ];

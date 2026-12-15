@@ -3,7 +3,8 @@
  * registration never touches the project directory.
  */
 import { homedir } from 'node:os';
-import { basename, parse } from 'node:path';
+import { basename, dirname, parse } from 'node:path';
+import { realpathSync } from 'node:fs';
 import type { App } from '../app.js';
 import type { Row } from '../database/db.js';
 import { canonicalDir, isInside, readFileNoFollow } from '../security/fs-safe.js';
@@ -31,6 +32,24 @@ const toProject = (r: Row): Project => ({
 });
 
 /** System locations that must never be registered as a project. */
+/**
+ * System and container directories that must never be a project root, compared
+ * after canonicalisation. Each entry is also resolved (macOS: /etc ->
+ * /private/etc), and the home directory and its parent are added.
+ */
+function forbiddenRoots(home: string): Set<string> {
+  const out = new Set<string>([home, dirname(home)]);
+  for (const p of FORBIDDEN_EXACT) {
+    out.add(p);
+    try {
+      out.add(realpathSync(p));
+    } catch {
+      /* absent on this system */
+    }
+  }
+  return out;
+}
+
 const FORBIDDEN_EXACT = [
   '/',
   '/bin',
@@ -43,6 +62,16 @@ const FORBIDDEN_EXACT = [
   '/private',
   '/opt',
   '/tmp',
+  '/private/etc',
+  '/private/var',
+  '/private/tmp',
+  '/Volumes',
+  '/Users',
+  '/home',
+  '/Applications',
+  '/dev',
+  '/proc',
+  '/root',
 ];
 
 export interface SettingsState {
@@ -102,7 +131,7 @@ export class ProjectService {
   validatePath(input: string): string {
     const real = canonicalDir(input);
     const home = canonicalDir(homedir());
-    if (FORBIDDEN_EXACT.includes(real) || real === home || parse(real).root === real)
+    if (forbiddenRoots(home).has(real) || parse(real).root === real)
       throw securityBlocked(
         `Refusing to register ${real} as a project.`,
         'Register a specific repository directory.',
@@ -171,6 +200,13 @@ export class ProjectService {
       .get(id) as Row;
     if (Number(active.n) > 0)
       throw conflict(`Project "${id}" has active sessions. Stop them first.`);
+    // Re-registering a project under a new name must not shed its security events.
+    const open = this.app.events.blockingFor(id).filter((e) => e.projectId === id);
+    if (open.length)
+      throw securityBlocked(
+        `Project "${id}" has ${open.length} open security event(s): ${open.map((e) => e.id).join(', ')}`,
+        'Investigate and acknowledge them first: devharness security events',
+      );
     this.app.db.prepare('DELETE FROM projects WHERE id = ?').run(id);
     if (this.app.config.preferences.current_project === id) {
       this.app.updateConfig(

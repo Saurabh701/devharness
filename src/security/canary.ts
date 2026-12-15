@@ -223,6 +223,18 @@ export function findMarkers(text: string, markers: Map<string, string>): MarkerH
   return hits;
 }
 
+/** Scan a whole file to EOF in bounded chunks (no size cap). */
+export function scanWholeFile(file: string, markers: Map<string, string>): MarkerHit[] {
+  const hits: MarkerHit[] = [];
+  let offset = 0;
+  for (;;) {
+    const r = scanFileIncremental(file, offset, markers);
+    hits.push(...r.hits);
+    if (r.offset === offset) return hits;
+    offset = r.offset;
+  }
+}
+
 /**
  * Incrementally scan an append-only file (a session transcript) from `offset`.
  * Returns new hits and the offset to continue from. Bounded per call.

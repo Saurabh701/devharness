@@ -7,11 +7,14 @@ import {
   closeSync,
   constants,
   existsSync,
+  fchmodSync,
+  fstatSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -19,7 +22,8 @@ import {
   writeSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep, basename } from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { isSameProcess, processStartToken } from '../process/pid.js';
 import { DevHarnessError, ExitCode, securityBlocked, usageError } from '../util/errors.js';
 
 export const DIR_MODE = 0o700;
@@ -152,6 +156,9 @@ export function writeFileAtomic(
     const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
     let off = 0;
     while (off < buf.length) off += writeSync(fd, buf, off, buf.length - off);
+    // Set the mode on the descriptor before the rename: a chmod by path after
+    // the rename would follow a symlink swapped in at the target.
+    fchmodSync(fd, mode);
     fsyncSync(fd);
   } catch (e) {
     closeSync(fd);
@@ -168,7 +175,6 @@ export function writeFileAtomic(
     throw new DevHarnessError(`File already exists: ${file}`, ExitCode.CONFLICT);
   }
   renameSync(tmp, file);
-  chmodSync(file, mode);
 }
 
 /** Append a line to a file opened with O_APPEND|O_NOFOLLOW (audit logs). */
@@ -187,13 +193,43 @@ export function appendLine(file: string, line: string, mode = FILE_MODE): void {
   }
 }
 
-/** Read a regular file without following a symlink at the final component. */
+/**
+ * Read a regular file without following a symlink at the final component.
+ * Opens with O_NOFOLLOW|O_NONBLOCK and checks the opened descriptor, so a
+ * symlink or FIFO swapped in after a check cannot be read through.
+ */
 export function readFileNoFollow(file: string, maxBytes = 5 * 1024 * 1024): string {
-  const st = lstatSync(file);
-  if (st.isSymbolicLink()) throw securityBlocked(`Refusing to read through symlink ${file}`);
-  if (!st.isFile()) throw securityBlocked(`Not a regular file: ${file}`);
-  if (st.size > maxBytes) throw securityBlocked(`File too large (${st.size} bytes): ${file}`);
-  return readFileSync(file, 'utf8');
+  return readBufferNoFollow(file, maxBytes).toString('utf8');
+}
+
+export function readBufferNoFollow(file: string, maxBytes = 5 * 1024 * 1024): Buffer {
+  let fd: number;
+  try {
+    fd = openSync(
+      file,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP' || code === 'EMLINK')
+      throw securityBlocked(`Refusing to read through symlink ${file}`);
+    throw e;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw securityBlocked(`Not a regular file: ${file}`);
+    if (st.size > maxBytes) throw securityBlocked(`File too large (${st.size} bytes): ${file}`);
+    const buf = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < buf.length) {
+      const n = readSync(fd, buf, off, buf.length - off, off);
+      if (n === 0) break;
+      off += n;
+    }
+    return buf.subarray(0, off);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export interface PermissionFinding {
@@ -218,12 +254,22 @@ export function auditPermissions(paths: string[]): PermissionFinding[] {
 
 /**
  * Cross-process mutual exclusion for read-modify-write of shared files
- * (config.yaml, context documents). The lock file is created with O_EXCL and
- * holds the owner's PID; a lock whose owner is dead is taken over.
+ * (config.yaml, context documents).
+ *
+ * Lock files live in DevHarness's private locks directory, never in a project
+ * (a repository could otherwise plant a FIFO, a symlink or a fake owner). The
+ * file is created with O_EXCL and records the owner's PID and start time; a
+ * lock whose owner is gone (or whose PID was reused) is taken over by renaming
+ * it aside first, so two waiters cannot both remove it.
  */
-export function withFileLock<T>(target: string, fn: () => T, timeoutMs = 10_000): T {
-  const lock = `${target}.lock`;
+export function withFileLock<T>(locksDir: string, key: string, fn: () => T, timeoutMs = 10_000): T {
+  ensurePrivateDir(locksDir);
+  const lock = join(
+    locksDir,
+    `${createHash('sha256').update(key).digest('hex').slice(0, 32)}.lock`,
+  );
   const deadline = Date.now() + timeoutMs;
+  const me = `${process.pid} ${processStartToken(process.pid) ?? ''}`;
   let fd: number | undefined;
   while (fd === undefined) {
     try {
@@ -232,28 +278,27 @@ export function withFileLock<T>(target: string, fn: () => T, timeoutMs = 10_000)
         constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
         FILE_MODE,
       );
-      writeSync(fd, String(process.pid));
+      writeSync(fd, me);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      let owner = 0;
-      try {
-        owner = Number(readFileSync(lock, 'utf8').trim());
-      } catch {
-        /* being created or removed; retry */
-      }
-      if (owner > 0 && !pidAlive(owner)) {
-        try {
-          unlinkSync(lock);
-        } catch {
-          /* someone else took it over */
-        }
+      const owner = readLockOwner(lock);
+      // An owner line that is empty or unparseable usually means the holder has
+      // created the file but not written its PID yet: only treat it as stale
+      // once it is clearly old.
+      const stale = owner
+        ? owner.valid
+          ? !isSameProcess(owner.pid, owner.token)
+          : Date.now() - owner.mtimeMs > 5_000
+        : false;
+      if (owner && stale) {
+        takeOverStale(lock, owner.raw);
         continue;
       }
       if (Date.now() > deadline)
         throw new DevHarnessError(
-          `Timed out waiting for lock ${lock}`,
+          `Timed out waiting for a DevHarness lock (${key}).`,
           ExitCode.CONFLICT,
-          'If no other DevHarness command is running, delete the lock file.',
+          `If no other DevHarness command is running, delete ${lock}.`,
         );
       sleepSync(25);
     }
@@ -262,20 +307,70 @@ export function withFileLock<T>(target: string, fn: () => T, timeoutMs = 10_000)
     return fn();
   } finally {
     closeSync(fd);
-    try {
-      unlinkSync(lock);
-    } catch {
-      /* ignore */
+    // Release only our own lock: if it was (wrongly) taken over, the file now
+    // belongs to another process and must not be removed.
+    if (readLockOwner(lock)?.raw === me) {
+      try {
+        unlinkSync(lock);
+      } catch {
+        /* ignore */
+      }
     }
   }
 }
 
-function pidAlive(pid: number): boolean {
+/** Read a lock's owner without following symlinks or blocking on FIFOs. */
+function readLockOwner(
+  lock: string,
+): { pid: number; token: string; raw: string; valid: boolean; mtimeMs: number } | null {
+  let fd: number;
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
+    fd = openSync(
+      lock,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return null; // vanished, or not something we will read
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > 256) return null;
+    const buf = Buffer.alloc(256);
+    const raw = buf.subarray(0, readSync(fd, buf, 0, 256, 0)).toString('utf8');
+    const [pid, ...token] = raw.trim().split(' ');
+    const n = Number(pid);
+    return {
+      pid: n,
+      token: token.join(' '),
+      raw,
+      valid: Number.isInteger(n) && n > 0,
+      mtimeMs: st.mtimeMs,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function takeOverStale(lock: string, staleRaw: string): void {
+  const aside = `${lock}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
+  try {
+    renameSync(lock, aside);
+  } catch {
+    return; // someone else took it over first
+  }
+  const moved = readLockOwner(aside);
+  if (moved && moved.raw !== staleRaw) {
+    // We moved a fresh lock another process had just taken: put it back.
+    try {
+      linkSync(aside, lock);
+    } catch {
+      /* lock was re-created meanwhile; the other holder keeps it */
+    }
+  }
+  try {
+    unlinkSync(aside);
+  } catch {
+    /* ignore */
   }
 }
 

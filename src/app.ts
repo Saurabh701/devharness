@@ -17,7 +17,10 @@ import {
   buildManifest,
   ensureKey,
   listFiles,
+  manifestAuthentic,
   readManifest,
+  sha256File,
+  signManifest,
   verifyManifest,
   writeManifest,
   type IntegrityResult,
@@ -26,7 +29,9 @@ import { ensurePrivateDir, withFileLock } from './security/fs-safe.js';
 import { ClaudeCodeProvider } from './providers/claude-code.js';
 import type { AgentProvider } from './providers/types.js';
 import type { IO } from './cli/io.js';
-import { DevHarnessError, ExitCode } from './util/errors.js';
+import { DevHarnessError, ExitCode, securityBlocked } from './util/errors.js';
+import { ancestorPids, isSameProcess } from './process/pid.js';
+import type { Row } from './database/db.js';
 
 export const APP_VERSION = readVersion();
 /** Content-derived id written by scripts/postbuild.mjs; "dev" when running from source. */
@@ -134,18 +139,30 @@ export class App {
   private reportRecovery(): void {
     const r = this.dbRecovery;
     if (!r) return;
+    // Bring the audit mirror back in line with the log file before writing to
+    // it, so the chain continues instead of forking with reused sequence numbers.
+    const resynced = this.audit.resyncFromFile();
     this.events.record({
       severity: 'high',
       type: 'database.corruption',
-      summary: 'The DevHarness database failed its integrity check and was recovered.',
-      details: { corruptCopy: r.corruptCopy, restoredFrom: r.restoredFrom, key: r.corruptCopy },
+      summary:
+        'The DevHarness database failed its integrity check and was recovered from a backup. Security events and sessions recorded after that backup may be missing; review before acknowledging.',
+      details: {
+        corruptCopy: r.corruptCopy,
+        restoredFrom: r.restoredFrom,
+        auditRecordsRestored: resynced,
+        key: r.corruptCopy,
+      },
     });
   }
 
   get audit(): AuditLog {
     if (!this._audit) {
       ensurePrivateDir(this.paths.logs);
-      this._audit = new AuditLog(this.db, this.paths.auditLog);
+      ensurePrivateDir(this.paths.security);
+      this._audit = new AuditLog(this.db, this.paths.auditLog, this.paths.auditCheckpoint, () =>
+        ensureKey(this.paths.integrityKey),
+      );
     }
     return this._audit;
   }
@@ -160,8 +177,24 @@ export class App {
     return this._canaries;
   }
 
+  /**
+   * Effective STRICT flag. STRICT applies when config.yaml says so, OR when the
+   * HMAC-authenticated baseline says so (a hand edit of config.yaml cannot lower
+   * the mode), OR when no authentic baseline exists for an installed home
+   * (fail closed).
+   */
   get strict(): boolean {
-    return this.config.security.mode === 'strict';
+    if (this.config.security.mode === 'strict') return true;
+    const m = this.authenticManifest();
+    if (m === undefined) return false; // not initialised yet
+    return m === null || m.mode !== 'standard';
+  }
+
+  /** undefined: no baseline yet (fresh home); null: present but not authentic. */
+  private authenticManifest(): import('./security/integrity.js').Manifest | null | undefined {
+    if (!existsSync(this.paths.integrityManifest)) return undefined;
+    const m = readManifest(this.paths.integrityManifest);
+    return manifestAuthentic(ensureKey(this.paths.integrityKey), m) ? m : null;
   }
 
   /**
@@ -176,15 +209,93 @@ export class App {
     data: Record<string, unknown> = {},
   ): Config {
     ensurePrivateDir(this.paths.home);
-    withFileLock(this.paths.config, () => {
+    withFileLock(this.paths.locks, 'config.yaml', () => {
+      this.assertConfigBaselined();
       const cfg = structuredClone(loadConfig(this.paths.config));
       mutate(cfg);
       saveConfig(this.paths.config, cfg);
       this._config = loadConfig(this.paths.config);
-      this.rebaseline();
+      this.rebaselineConfigOnly();
     });
     this.audit.record('config.change', { reason, ...data });
     return this.config;
+  }
+
+  /**
+   * Refuse to build on a config.yaml that was changed outside DevHarness:
+   * otherwise any routine command would silently bless the hand edit.
+   */
+  private assertConfigBaselined(): void {
+    const m = this.authenticManifest();
+    if (m === undefined) return; // initialisation in progress
+    const entry = m?.entries.find((e) => e.label === 'config.yaml');
+    if (!m || !entry || entry.sha256 !== sha256File(this.paths.config))
+      throw new DevHarnessError(
+        'config.yaml no longer matches the integrity baseline (changed outside DevHarness, or the baseline is invalid).',
+        ExitCode.SECURITY_BLOCKED,
+        'Review it with: devharness security verify   then accept with: devharness security baseline',
+      );
+  }
+
+  /**
+   * After an authorised config change, update ONLY the config.yaml entry and the
+   * recorded mode. Application-file entries are kept as they are, so a config
+   * change can never accept tampered application code.
+   */
+  private rebaselineConfigOnly(): void {
+    const key = ensureKey(this.paths.integrityKey);
+    const m = readManifest(this.paths.integrityManifest);
+    if (!manifestAuthentic(key, m)) {
+      if (m === null && !existsSync(this.paths.integrityManifest)) return this.rebaseline();
+      return; // leave the invalid manifest in place: it stays a finding
+    }
+    const { hmac: _old, ...body } = m;
+    void _old;
+    writeManifest(
+      this.paths.integrityManifest,
+      signManifest(key, {
+        ...body,
+        mode: this.config.security.mode,
+        entries: body.entries.map((e) =>
+          e.label === 'config.yaml' ? { ...e, sha256: sha256File(e.path) } : e,
+        ),
+      }),
+    );
+  }
+
+  /**
+   * Sensitive operations (acknowledging events, trusting settings, accepting a
+   * baseline, weakening the mode) must come from the user, not from an agent
+   * DevHarness launched. Refuse when this process descends from a live agent
+   * process, or carries the session marker DevHarness puts in agent
+   * environments. Same-user code can evade both (see THREAT_MODEL.md), so this
+   * is a tripwire, not a boundary.
+   */
+  assertOutsideAgentSession(): void {
+    const marker = this.env.DEVHARNESS_SESSION_ID;
+    if (marker)
+      throw securityBlocked(
+        `Refused: this command was started from inside DevHarness session ${marker}.`,
+        'Run sensitive commands yourself, from a terminal that is not running an agent.',
+      );
+    const rows = this.db
+      .prepare(
+        "SELECT id, child_pid, child_started FROM sessions WHERE status IN ('starting','running','paused') AND child_pid IS NOT NULL",
+      )
+      .all() as Row[];
+    if (!rows.length) return;
+    const ancestors = new Set(ancestorPids());
+    for (const r of rows) {
+      const pid = Number(r.child_pid);
+      if (
+        ancestors.has(pid) &&
+        isSameProcess(pid, r.child_started ? String(r.child_started) : null)
+      )
+        throw securityBlocked(
+          `Refused: this command is running inside the agent process tree of session ${String(r.id)}.`,
+          'Run sensitive commands yourself, from a terminal that is not running an agent.',
+        );
+    }
   }
 
   /** Files whose unexpected modification is a security signal. */
@@ -196,8 +307,12 @@ export class App {
     const code = appCodeDir();
     // Only hash installed application files (dist/), not a dev checkout's src/.
     if (/[\\/]dist$/.test(code)) {
-      for (const f of listFiles(code, (p) => p.endsWith('.js')))
+      // All shipped code plus the metadata that decides how changes are reported
+      // (build-info.json) and the package manifest.
+      for (const f of listFiles(code, (p) => p.endsWith('.js') || p.endsWith('.json')))
         t.push({ path: f, label: `app ${f.slice(code.length + 1)}` });
+      const pkg = join(code, '..', 'package.json');
+      if (existsSync(pkg)) t.push({ path: pkg, label: 'app package.json' });
     }
     return t;
   }
@@ -207,7 +322,12 @@ export class App {
     const key = ensureKey(this.paths.integrityKey);
     writeManifest(
       this.paths.integrityManifest,
-      buildManifest(key, this.integrityTargets(), `${APP_VERSION}+${APP_BUILD}`),
+      buildManifest(
+        key,
+        this.integrityTargets(),
+        `${APP_VERSION}+${APP_BUILD}`,
+        this.config.security.mode,
+      ),
     );
   }
 
@@ -216,14 +336,12 @@ export class App {
     const m = readManifest(this.paths.integrityManifest);
     const res = verifyManifest(key, m);
     const build = `${APP_VERSION}+${APP_BUILD}`;
-    if (m && m.app_version !== build) {
-      // A new build was installed: its file hashes are expected to differ. This
-      // is reported (appChanged) rather than treated as tampering. A file edited
-      // after the build keeps the old build id and is still reported as modified.
-      res.findings = res.findings.filter((f) => !f.label.startsWith('app '));
-      res.ok = res.findings.length === 0;
+    // A different build id is only a hint that this may be an upgrade. The build
+    // id is not secret (anyone can recompute or edit it), so changed application
+    // files remain findings either way and must be accepted with an explicit,
+    // confirmed `devharness security baseline`.
+    if (m && typeof m.app_version === 'string' && m.app_version !== build)
       res.appChanged = { from: m.app_version, to: build };
-    }
     return res;
   }
 

@@ -14,11 +14,13 @@ export interface Paths {
   backups: string;
   logs: string;
   auditLog: string;
+  auditCheckpoint: string;
   security: string;
   integrityKey: string;
   integrityManifest: string;
   canaries: string;
   evidence: string;
+  locks: string;
 }
 
 export function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
@@ -44,10 +46,12 @@ export function buildPaths(home: string): Paths {
     backups: join(data, 'backups'),
     logs,
     auditLog: join(logs, 'audit.jsonl'),
+    auditCheckpoint: join(security, 'audit-head.json'),
     security,
     integrityKey: join(security, 'integrity.key'),
     integrityManifest: join(security, 'integrity.json'),
     canaries: join(security, 'canaries'),
     evidence: join(security, 'evidence'),
+    locks: join(home, 'locks'),
   };
 }

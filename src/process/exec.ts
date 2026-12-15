@@ -4,6 +4,8 @@
  *  - arguments are always arrays (spawn/execFile, never a shell);
  *  - environments are built explicitly by the caller (see security/env.ts).
  */
+import { tmpdir } from 'node:os';
+import { sanitizePath } from '../security/env.js';
 import { execFile, spawn, type ChildProcess, type StdioOptions } from 'node:child_process';
 import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -79,7 +81,8 @@ export function runCapture(
       file,
       args,
       {
-        cwd: opts.cwd,
+        // Default to a neutral directory, never the (possibly untrusted) current one.
+        cwd: opts.cwd ?? tmpdir(),
         env: opts.env ?? minimalEnv(),
         timeout: opts.timeoutMs ?? 30_000,
         maxBuffer: opts.maxBuffer ?? 8 * 1024 * 1024,
@@ -108,7 +111,7 @@ export function runCapture(
 export function minimalEnv(extra: Record<string, string> = {}): Record<string, string> {
   const env: Record<string, string> = {};
   for (const k of ['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', 'SSH_AUTH_SOCK']) {
-    const v = process.env[k];
+    const v = k === 'PATH' ? sanitizePath(process.env.PATH) : process.env[k];
     if (v !== undefined) env[k] = v;
   }
   // Keep git deterministic and non-interactive.

@@ -5,7 +5,7 @@
  * Supervision of a running session lives in supervisor.ts.
  */
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import type { App } from '../app.js';
 import type { Row } from '../database/db.js';
 import { AccountService } from '../accounts/service.js';
@@ -16,7 +16,7 @@ import type { Handoff, HandoffReview } from '../handoffs/service.js';
 import { TRUSTED_SYSTEM_APPEND } from '../providers/claude-code.js';
 import { buildChildEnv } from '../security/env.js';
 import { canonicalDir, isInside } from '../security/fs-safe.js';
-import { isAlive, isSameProcess, signalVerified } from '../process/pid.js';
+import { isSameProcess, signalVerified } from '../process/pid.js';
 import type { SecurityEvent } from '../security/events.js';
 import type { IntegrityResult } from '../security/integrity.js';
 import { SecurityService } from '../security/service.js';
@@ -183,7 +183,9 @@ export class SessionService {
       const child = isSameProcess(x.childPid, x.childStarted);
       if (!sup && !child) {
         // Allow a just-starting session a moment before the child is recorded.
-        if (x.status === 'starting' && x.supervisorPid && isAlive(x.supervisorPid)) continue;
+        // (Identity checked by start time, so a reused PID cannot keep it alive.)
+        if (x.status === 'starting' && isSameProcess(x.supervisorPid, x.supervisorStarted))
+          continue;
         this.app.db
           .prepare(
             "UPDATE sessions SET status = 'lost', ended_at = COALESCE(ended_at, ?) WHERE id = ?",
@@ -252,21 +254,34 @@ export class SessionService {
     const integrity = app.verifyIntegrity();
     if (!integrity.ok) {
       const msg = `Integrity check failed for ${integrity.findings.length} protected file(s).`;
-      if (app.strict)
+      // A modified config.yaml or baseline always blocks: the mode itself is
+      // read from those files, so they cannot be allowed to vouch for themselves.
+      const selfVouching = integrity.findings.some(
+        (f) => f.label === 'config.yaml' || f.label === 'integrity manifest',
+      );
+      if (app.strict || selfVouching)
         throw securityBlocked(
           msg,
           'Review with: devharness security verify   then accept with: devharness security baseline',
         );
       warnings.push(msg);
     }
-    const canaryFindings = app.config.security.canary_detection
-      ? app.canaries.checkFiles().filter((f) => f.confidence === 'high')
-      : [];
-    if (canaryFindings.length)
-      this.security.recordCanaryFindings(canaryFindings, {
-        projectId: req.project.id,
-        accountId: account.id,
-      });
+    const canaryFindings =
+      app.config.security.canary_detection || app.strict
+        ? app.canaries.checkFiles().filter((f) => f.confidence === 'high')
+        : [];
+    if (canaryFindings.length) {
+      // Canaries protect every account, so their events are global (no project):
+      // they block sessions in every project until acknowledged.
+      this.security.recordCanaryFindings(canaryFindings, { accountId: account.id });
+      const msg = `${canaryFindings.length} canary file(s) were modified, replaced or removed.`;
+      if (app.strict)
+        throw securityBlocked(
+          msg,
+          'Investigate with: devharness security events   then: devharness security canary list',
+        );
+      warnings.push(msg);
+    }
     const blockingEvents = app.events.blockingFor(req.project.id);
     if (blockingEvents.length) {
       const msg = `${blockingEvents.length} open security event(s) affect this project: ${blockingEvents.map((e) => e.id).join(', ')}`;
@@ -300,8 +315,15 @@ export class SessionService {
     const contextAvailable = this.context.exists(req.project);
     const contextPrimed =
       !req.resumeOf && (req.context || !!req.handoff) && (contextAvailable || !!req.handoff);
+    // The handoff being applied was already reviewed (and confirmed) in the
+    // apply loop; every other file under .devharness/ is still checked here.
+    const appliedHandoff = req.handoff
+      ? relative(ctxDir, req.handoff.handoff.path).split(sep).join('/')
+      : null;
     const contextFindings =
-      contextPrimed && contextAvailable ? this.context.verify(req.project) : [];
+      contextPrimed && contextAvailable
+        ? this.context.verify(req.project).filter((f) => f.file !== appliedHandoff)
+        : [];
     const addDirs: string[] = [];
     if (contextPrimed && !isInside(cwd, ctxDir)) addDirs.push(ctxDir);
 
@@ -319,13 +341,15 @@ export class SessionService {
 
     const nativeSessionId = req.resumeOf?.nativeSessionId ?? uuid();
     const sec = app.config.security;
-    const { env, withheld } = buildChildEnv(app.env, {
-      mode: sec.mode,
-      restricted: sec.restricted_environment,
-      passthrough: sec.env_passthrough,
-      set: app.provider.profileEnv(profileDir),
-    });
     const id = `s-${uuid().slice(0, 8)}`;
+    const { env, withheld } = buildChildEnv(app.env, {
+      mode: app.strict ? 'strict' : 'standard',
+      restricted: sec.restricted_environment || app.strict,
+      passthrough: sec.env_passthrough,
+      // DEVHARNESS_SESSION_ID marks the agent's environment so DevHarness can
+      // refuse sensitive commands the agent runs (see assertOutsideAgentSession).
+      set: { ...app.provider.profileEnv(profileDir), DEVHARNESS_SESSION_ID: id },
+    });
     const args = app.provider.sessionArgs({
       ...(req.resumeOf ? { resumeNativeSessionId: nativeSessionId } : { nativeSessionId }),
       isolateProjectSettings: isolateSettings,

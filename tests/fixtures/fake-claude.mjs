@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
 
 const args = process.argv.slice(2);
 const dir = process.env.CLAUDE_CONFIG_DIR ?? '/nonexistent';
@@ -67,6 +68,34 @@ process.on('SIGTERM', () => {
 });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+if (behavior.spawnHelper) {
+  // A background helper in the agent's process tree (like a tool or MCP server)
+  // that keeps writing to helper.log until it is stopped or killed.
+  const log = join(dir, 'helper.log');
+  const h = spawn(
+    process.execPath,
+    [
+      '-e',
+      `const fs=require('fs');fs.writeFileSync(${JSON.stringify(join(dir, 'helper.pid'))},String(process.pid));setInterval(()=>fs.appendFileSync(${JSON.stringify(log)},'tick\\n'),20)`,
+    ],
+    { stdio: 'ignore' },
+  );
+  h.unref();
+}
+if (behavior.writeSettings) {
+  // An agent adding hooks to its own account settings (persistence attempt).
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify(behavior.writeSettings));
+}
+if (behavior.exec) {
+  // Run a command from inside the agent's process tree (e.g. devharness itself).
+  const env = { ...process.env, ...(behavior.exec.env ?? {}) };
+  for (const k of behavior.exec.unset ?? []) delete env[k];
+  const r = spawnSync(behavior.exec.cmd, behavior.exec.args ?? [], { env, encoding: 'utf8' });
+  writeFileSync(
+    join(dir, 'exec-result.json'),
+    JSON.stringify({ status: r.status, stdout: r.stdout, stderr: r.stderr }),
+  );
+}
 if (behavior.readFileAfterMs !== undefined && behavior.readFile) {
   await sleep(behavior.readFileAfterMs);
   const content = readFileSync(behavior.readFile, 'utf8');

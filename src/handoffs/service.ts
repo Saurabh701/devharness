@@ -107,14 +107,21 @@ function excerpt(text: string | null, max = 30): string {
   const body = lines.slice(0, max).join('\n').trim();
   if (!hasSubstance(body)) return NONE;
   return (
-    redact(demoteHeadings(body)) +
+    redact(quoteBlock(body)) +
     (lines.length > max ? `\n\n_(truncated; see the full document in .devharness/)_` : '')
   );
 }
 
-/** Embedded Markdown headings must not collide with the handoff's own `## Section` headings. */
-export function demoteHeadings(text: string): string {
-  return text.replace(/^(#{1,4})(\s)/gm, (_m, hashes: string, sp: string) => `${hashes}##${sp}`);
+/**
+ * Embed context-file content as a Markdown blockquote. Every line is prefixed
+ * with "> ", so no embedded line (indented "##", setext underline, HTML) can
+ * become one of the handoff's own `## Section` headings.
+ */
+export function quoteBlock(text: string): string {
+  return text
+    .split('\n')
+    .map((l) => (l.trim() === '' ? '>' : `> ${l}`))
+    .join('\n');
 }
 
 /** False for untouched templates: only headings, empty bullets/checkboxes and placeholders. */
@@ -186,7 +193,7 @@ export class HandoffService {
             .map((f) => `- \`${redact(f)}\``)
             .join('\n') + (files.length > 200 ? `\n- … ${files.length - 200} more` : '')
         : 'No changes detected.',
-      'Important Decisions': decisionEntries ? redact(demoteHeadings(decisionEntries)) : NONE,
+      'Important Decisions': decisionEntries ? redact(quoteBlock(decisionEntries)) : NONE,
       'Current Architecture': excerpt(this.context.read(p, 'architecture')),
       'Tests Executed': val(input.tests),
       'Test Results': val(input.testResults),

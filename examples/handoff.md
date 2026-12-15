@@ -62,8 +62,8 @@ _Not provided._
 
 ## Pending Work
 
-- [ ] multiline quoted fields
-- [ ] progress reporting
+> - [ ] multiline quoted fields
+> - [ ] progress reporting
 
 ## Recommended Next Steps
 

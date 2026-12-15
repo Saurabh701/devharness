@@ -46,14 +46,41 @@ export function quickCheck(db: Database): string {
   return String(row ? Object.values(row)[0] : 'no result');
 }
 
+/** SQLITE_CORRUPT (11) or SQLITE_NOTADB (26), by result code or message. */
+function isCorruptionError(e: unknown): boolean {
+  const code = Number((e as { errcode?: number }).errcode ?? -1) & 0xff;
+  const msg = e instanceof Error ? e.message : String(e);
+  return (
+    code === 11 || code === 26 || /malformed|not a database|file is encrypted|corrupt/i.test(msg)
+  );
+}
+
+/**
+ * True when healthy, false when definitely corrupt. Any other failure
+ * (permissions, a lock held too long, too many open files) is rethrown: such a
+ * database must never be moved aside and replaced by an older copy.
+ */
 function isHealthy(file: string): boolean {
+  let db: Database;
   try {
-    const db = openRaw(file);
-    try {
-      return quickCheck(db) === 'ok';
-    } finally {
-      db.close();
-    }
+    db = openRaw(file);
+  } catch (e) {
+    if (isCorruptionError(e)) return false;
+    throw e;
+  }
+  try {
+    return quickCheck(db) === 'ok';
+  } catch (e) {
+    if (isCorruptionError(e)) return false;
+    throw e;
+  } finally {
+    db.close();
+  }
+}
+
+function isHealthyBackup(file: string): boolean {
+  try {
+    return isHealthy(file);
   } catch {
     return false;
   }
@@ -111,7 +138,7 @@ export function openDatabase(file: string, backupDir: string): OpenResult {
     }
     let restoredFrom: string | null = null;
     const backup = latestBackup(backupDir);
-    if (backup && isHealthy(backup)) {
+    if (backup && isHealthyBackup(backup)) {
       copyFileSync(backup, file);
       restoredFrom = backup;
     }

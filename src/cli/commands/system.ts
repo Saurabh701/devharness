@@ -12,9 +12,17 @@ import { assertNotRoot } from '../../process/exec.js';
 import { Git } from '../../worktrees/git.js';
 import { quickCheck } from '../../database/db.js';
 
-export function initialize(app: App): { createdConfig: boolean; baselined: boolean } {
+export function initialize(app: App): {
+  createdConfig: boolean;
+  baselined: boolean;
+  manifestMissing: boolean;
+} {
   assertNotRoot();
   const p = app.paths;
+  // Existing state means this is not a first run: a missing baseline is then
+  // suspicious and must not be silently recreated (that would bless whatever
+  // config.yaml and application files are currently on disk).
+  const hadState = existsSync(p.database) || existsSync(p.auditLog);
   for (const d of [
     p.home,
     p.accounts,
@@ -39,12 +47,25 @@ export function initialize(app: App): { createdConfig: boolean; baselined: boole
   const security = new SecurityService(app);
   security.ensureCanaries();
   let baselined = false;
+  let manifestMissing = false;
   if (!existsSync(p.integrityManifest)) {
-    app.rebaseline();
-    baselined = true;
+    if (hadState) {
+      manifestMissing = true;
+      if (!app.events.hasOpen('integrity.manifest_missing', 'integrity-manifest'))
+        app.events.record({
+          severity: 'high',
+          type: 'integrity.manifest_missing',
+          summary:
+            'The integrity baseline is missing although DevHarness state exists. It was not recreated automatically.',
+          details: { key: 'integrity-manifest', path: p.integrityManifest },
+        });
+    } else {
+      app.rebaseline();
+      baselined = true;
+    }
   }
-  app.audit.record('init', { createdConfig, baselined, version: APP_VERSION });
-  return { createdConfig, baselined };
+  app.audit.record('init', { createdConfig, baselined, manifestMissing, version: APP_VERSION });
+  return { createdConfig, baselined, manifestMissing };
 }
 
 export function registerSystem(program: Command, ctx: CliContext): void {
@@ -70,7 +91,13 @@ export function registerSystem(program: Command, ctx: CliContext): void {
           io.out(
             r.baselined
               ? '  integrity baseline recorded'
-              : '  existing integrity baseline kept (check with: devharness security verify)',
+              : r.manifestMissing
+                ? paint(
+                    io,
+                    'red',
+                    '  integrity baseline MISSING: not recreated. Review with `devharness security verify`, then `devharness security baseline`.',
+                  )
+                : '  existing integrity baseline kept (check with: devharness security verify)',
           );
           io.out(`  canaries ${app.canaries.list().length} planted`);
           io.out('');
@@ -101,8 +128,8 @@ export function registerSystem(program: Command, ctx: CliContext): void {
           const [maj, min] = process.versions.node.split('.').map(Number) as [number, number];
           add(
             'node',
-            maj > 22 || (maj === 22 && min >= 13) ? 'ok' : 'fail',
-            `v${process.versions.node} (requires >= 22.13)`,
+            maj > 22 || (maj === 22 && min >= 16) ? 'ok' : 'fail',
+            `v${process.versions.node} (requires >= 22.16)`,
           );
           add(
             'user',

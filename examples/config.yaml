@@ -37,6 +37,6 @@ providers:
   claude_code:
     executable: null # absolute path, or null to find `claude` on PATH
 
-storage:
+storage: # informational: set the location with DEVHARNESS_HOME
   directory: ~/.devharness
-  database: data/devharness.db
+  database: data/devharness.db # fixed

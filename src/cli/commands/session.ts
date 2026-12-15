@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import type { Command } from 'commander';
 import { action, chooseAccount, json, yesOpt, type CliContext } from '../shared.js';
-import { paint, requireConfirm, table, type IO } from '../io.js';
+import { paint, requireConfirm, table, untrusted, type IO } from '../io.js';
 import type { App } from '../../app.js';
 import {
   SessionService,
@@ -57,7 +57,7 @@ async function gateContext(app: App, io: IO, plan: LaunchPlan, yes?: boolean): P
   io.out(paint(io, 'yellow', 'Context verification findings:'));
   for (const f of [...serious, ...warn])
     io.out(
-      `  ${f.level === 'error' ? paint(io, 'red', 'error') : paint(io, 'yellow', 'warn ')} ${f.file}: ${f.message}`,
+      `  ${f.level === 'error' ? paint(io, 'red', 'error') : paint(io, 'yellow', 'warn ')} ${untrusted(f.file)}: ${untrusted(f.message)}`,
     );
   if (serious.length && app.strict)
     throw securityBlocked(

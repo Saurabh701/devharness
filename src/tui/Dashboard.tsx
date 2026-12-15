@@ -16,8 +16,8 @@ export interface DashboardProps {
 }
 
 const SHORTCUTS: [string, string][] = [
-  ['N', 'New session (selected project + account)'],
-  ['R', 'Resume most recent ended session (same account)'],
+  ['N', 'New session (selected project; asks for the account unless you picked one)'],
+  ['R', "Resume the selected project's most recent ended session (same account)"],
   ['I', 'Inspect selected active session'],
   ['A', 'Make selected account the default'],
   ['P', 'Priority: +/- on selected account'],
@@ -68,6 +68,9 @@ export function Dashboard({ data, color, onAction }: DashboardProps) {
     sessions: 0,
   });
   const [message, setMessage] = useState<string>('');
+  // The account highlight starts on the default; it only counts as a choice
+  // once the user has moved it. Otherwise `session start` asks interactively.
+  const [accountChosen, setAccountChosen] = useState(false);
 
   const account = data.accounts[sel.accounts];
   const project = data.projects[sel.projects];
@@ -93,9 +96,15 @@ export function Dashboard({ data, color, onAction }: DashboardProps) {
         : pane === 'projects'
           ? data.projects.length
           : data.sessions.length;
-    if (key.upArrow) return setSel({ ...sel, [pane]: Math.max(0, sel[pane] - 1) });
-    if (key.downArrow)
-      return setSel({ ...sel, [pane]: Math.min(Math.max(0, len - 1), sel[pane] + 1) });
+    if (key.upArrow || key.downArrow) {
+      if (pane === 'accounts') setAccountChosen(true);
+      return setSel({
+        ...sel,
+        [pane]: key.upArrow
+          ? Math.max(0, sel[pane] - 1)
+          : Math.min(Math.max(0, len - 1), sel[pane] + 1),
+      });
+    }
     if (pane === 'accounts' && account && (input === '+' || input === '-')) {
       const next = Math.min(999, Math.max(1, account.priority + (input === '+' ? -1 : 1)));
       return finish({
@@ -112,13 +121,19 @@ export function Dashboard({ data, color, onAction }: DashboardProps) {
           if (!account) return setMessage('Add an account first: devharness account add <id>');
           finish({
             type: 'cli',
-            args: ['session', 'start', '--project', p, '--account', account.id],
+            args: [
+              'session',
+              'start',
+              '--project',
+              p,
+              ...(accountChosen ? ['--account', account.id] : []),
+            ],
             pause: true,
           });
         });
       case 'r': {
-        const target = data.recent[0];
-        if (!target) return setMessage('No ended session to resume.');
+        const target = data.recent.find((s) => s.projectId === project?.id);
+        if (!target) return setMessage('No ended session to resume for the selected project.');
         return finish({ type: 'cli', args: ['session', 'resume', target.id], pause: true });
       }
       case 'i':

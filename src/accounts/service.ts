@@ -174,8 +174,8 @@ export class AccountService {
   childEnv(id: string): Record<string, string> {
     const sec = this.app.config.security;
     return buildChildEnv(this.app.env, {
-      mode: sec.mode,
-      restricted: sec.restricted_environment,
+      mode: this.app.strict ? 'strict' : 'standard',
+      restricted: sec.restricted_environment || this.app.strict,
       passthrough: sec.env_passthrough,
       set: this.app.provider.profileEnv(this.dir(id)),
     }).env;

@@ -35,7 +35,10 @@ describe('multiple DevHarness processes', () => {
     for (let i = 0; i < 12; i++)
       jobs.push(cli(['context', 'update', 'tasks', '--project', 'app', '-m', `task ${i}`]));
     const results = await Promise.all(jobs);
-    expect(results.map((r) => r.code)).toEqual(Array(12).fill(0));
+    expect(
+      results.map((r) => r.code),
+      results.map((r) => r.err).join('\n'),
+    ).toEqual(Array(12).fill(0));
     const audit = await cli(['security', 'audit', '--json']);
     const v = JSON.parse(audit.out).verification;
     expect(v.problems).toEqual([]);

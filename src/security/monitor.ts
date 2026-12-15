@@ -9,7 +9,7 @@
  * The monitor only observes. Deciding what to do (pause, alert, ask the user)
  * is the supervisor's job, via the onAlert callback.
  */
-import { watch, type FSWatcher } from 'node:fs';
+import { statSync, watch, type FSWatcher } from 'node:fs';
 import { dirname } from 'node:path';
 import type { App } from '../app.js';
 import {
@@ -24,20 +24,32 @@ import type { IntegrityResult } from './integrity.js';
 export type MonitorAlert =
   | { kind: 'canary-file'; findings: CanaryFinding[] }
   | { kind: 'marker'; hits: MarkerHit[]; transcript: string }
-  | { kind: 'integrity'; result: IntegrityResult };
+  | { kind: 'integrity'; result: IntegrityResult }
+  | { kind: 'error'; message: string };
 
 export interface MonitorOptions {
   profileDir: string;
   nativeSessionId: string | null;
+  /** Working directory of the session; locates the expected transcript folder. */
+  cwd?: string;
   intervalMs?: number;
   onAlert: (a: MonitorAlert) => void;
+}
+
+function sizeOf(f: string): number {
+  try {
+    return statSync(f).size;
+  } catch {
+    return 0;
+  }
 }
 
 export class SessionMonitor {
   private watchers: FSWatcher[] = [];
   private timer: NodeJS.Timeout | undefined;
-  private transcript: string | null = null;
-  private offset = 0;
+  /** Scan offset per transcript file (main transcript and subagent transcripts). */
+  private offsets = new Map<string, number>();
+  private errorReported = false;
   private canaries: Canary[] = [];
   private markers = new Map<string, string>();
   private reported = new Set<string>();
@@ -66,8 +78,8 @@ export class SessionMonitor {
         /* directory may not support watching; the periodic sweep still runs */
       }
     }
-    // Resume sessions append to an existing transcript: only new content counts.
-    this.locateTranscript(true);
+    // Resume sessions append to existing transcripts: only new content counts.
+    for (const f of this.transcriptFiles()) this.offsets.set(f, sizeOf(f));
     this.timer = setInterval(() => this.sweep(), this.opts.intervalMs ?? 3000);
     this.timer.unref();
   }
@@ -78,20 +90,30 @@ export class SessionMonitor {
     this.debounce.unref();
   }
 
-  private locateTranscript(skipExisting: boolean): void {
-    if (this.transcript || !this.opts.nativeSessionId) return;
-    this.transcript = this.app.provider.findTranscript(
+  private transcriptFiles(): string[] {
+    if (!this.opts.nativeSessionId) return [];
+    return this.app.provider.transcriptFiles(
       this.opts.profileDir,
       this.opts.nativeSessionId,
+      this.opts.cwd,
     );
-    if (this.transcript && skipExisting) {
-      this.offset = scanFileIncremental(this.transcript, 0, new Map()).offset;
-    }
   }
 
   /** One full check. Public so the supervisor can run a final sweep at exit. */
   sweep(): void {
     if (this.stopped) return;
+    try {
+      this.sweepOnce();
+    } catch (e) {
+      // Fail closed: a check that cannot run is itself an alert (reported once),
+      // never a crash of the supervisor.
+      if (this.errorReported) return;
+      this.errorReported = true;
+      this.opts.onAlert({ kind: 'error', message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  private sweepOnce(): void {
     const findings = this.canaries
       .flatMap((c) => checkCanaryFile(c))
       .filter((f) => {
@@ -117,12 +139,19 @@ export class SessionMonitor {
       this.pendingIntegrity = null;
     }
 
-    this.locateTranscript(false);
-    if (this.transcript && this.markers.size) {
-      const r = scanFileIncremental(this.transcript, this.offset, this.markers);
-      this.offset = r.offset;
-      if (r.hits.length)
-        this.opts.onAlert({ kind: 'marker', hits: r.hits, transcript: this.transcript });
+    if (!this.markers.size) return;
+    for (const file of this.transcriptFiles()) {
+      let offset = this.offsets.get(file) ?? 0;
+      const hits: MarkerHit[] = [];
+      // Read to EOF (bounded chunks) so a large burst cannot push content past the scan.
+      for (let i = 0; i < 64; i++) {
+        const r = scanFileIncremental(file, offset, this.markers);
+        hits.push(...r.hits);
+        if (r.offset === offset) break;
+        offset = r.offset;
+      }
+      this.offsets.set(file, offset);
+      if (hits.length) this.opts.onAlert({ kind: 'marker', hits, transcript: file });
     }
   }
 

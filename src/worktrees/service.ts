@@ -145,8 +145,19 @@ export class WorktreeService {
       branch: present ? await this.git.branch(w.path) : null,
       head: present ? await this.git.head(w.path) : null,
       dirty: present ? await this.git.status(w.path) : [],
+      ignored: present ? (await this.ignoredFiles(w.path)).slice(0, 1000) : [],
       activeSessions: sessions.map((s) => String(s.id)),
     };
+  }
+
+  private async ignoredFiles(path: string): Promise<string[]> {
+    try {
+      return (await this.git.statusOrThrow(path, true))
+        .filter((l) => l.startsWith('!! '))
+        .map((l) => l.slice(3));
+    } catch {
+      return [];
+    }
   }
 
   /** Remove a worktree via `git worktree remove`. Never deletes the branch. */
@@ -155,10 +166,14 @@ export class WorktreeService {
     if (info.activeSessions.length)
       throw conflict(`Worktree "${name}" has active sessions: ${info.activeSessions.join(', ')}`);
     if (info.present) {
-      if (info.dirty.length && !force)
+      // Fail closed: if git cannot report the state, do not assume it is clean.
+      const all = await this.git.statusOrThrow(info.worktree.path, true);
+      const dirty = all.filter((l) => !l.startsWith('!! '));
+      const ignored = all.filter((l) => l.startsWith('!! '));
+      if ((dirty.length || ignored.length) && !force)
         throw conflict(
-          `Worktree "${name}" has ${info.dirty.length} uncommitted change(s).`,
-          'Commit or stash them, or pass --force (you will be asked to confirm).',
+          `Worktree "${name}" has ${dirty.length} uncommitted change(s) and ${ignored.length} ignored file(s) (e.g. .env) that removal would delete.`,
+          'Commit, stash or move them, or pass --force (you will be asked to confirm).',
         );
       const args = ['worktree', 'remove', ...(force ? ['--force'] : []), '--', info.worktree.path];
       const r = await this.git.run(p.path, args, 120_000);

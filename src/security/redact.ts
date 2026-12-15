@@ -28,11 +28,16 @@ export const SECRET_PATTERNS: SecretPattern[] = [
   { id: 'npm-token', re: /\bnpm_[A-Za-z0-9]{36}\b/g },
   { id: 'jwt', re: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g },
   { id: 'bearer', re: /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{16,}/gi },
+  { id: 'basic-auth', re: /\b(Basic)\s+[A-Za-z0-9+/]{8,}={0,2}/g },
   { id: 'url-credentials', re: /\b([a-z][a-z0-9+.-]*:\/\/)[^\s:/@]+:[^\s@/]+@/gi },
   {
-    // KEY=value / "key": "value" assignments where the name looks sensitive
+    // KEY=value / "key": "value" assignments where the name looks sensitive.
+    // The sensitive word must end the name or be followed by a separator
+    // (AUTHOR, PASSWORDLESS are not secrets), and counters/limits/URLs named
+    // after tokens (token_count, TOKEN_LIMIT) are not redacted. Quoted values
+    // may contain spaces.
     id: 'secret-assignment',
-    re: /\b([A-Za-z0-9_.-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|AUTH)[A-Za-z0-9_.-]*)(["']?\s*[:=]\s*["']?)([^\s"',;]{6,})/gi,
+    re: /\b([A-Za-z0-9_.-]{0,64}?(?:SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE|PASS|PWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?|AUTH)(?![A-Za-z])(?![_.-]?(?:COUNT|LIMIT|USAGE|TYPE|URL|URI|ENDPOINT|NAME|FILE|PATH|LEN|LENGTH|EXPIRES?|TTL|SIZE|ID)S?\b)[A-Za-z0-9_.-]{0,64})(["']?\s*[:=]\s*)("[^"\n]{4,200}"|'[^'\n]{4,200}'|[^\s"',;]{6,})/gi,
   },
 ];
 
@@ -64,7 +69,7 @@ export function redact(text: string): string {
     re.lastIndex = 0;
     if (id === 'secret-assignment') {
       out = out.replace(re, (_m, name: string, sep: string) => `${name}${sep}${REDACTED}`);
-    } else if (id === 'bearer') {
+    } else if (id === 'bearer' || id === 'basic-auth') {
       out = out.replace(re, (_m, word: string) => `${word} ${REDACTED}`);
     } else if (id === 'url-credentials') {
       out = out.replace(re, (_m, scheme: string) => `${scheme}${REDACTED}@`);
@@ -76,7 +81,7 @@ export function redact(text: string): string {
 }
 
 const SENSITIVE_KEY_RE =
-  /(secret|token|password|passwd|api_?key|access_?key|private|credential|auth|cookie|session_?key)/i;
+  /(secret|token|password|passwd|passphrase|pass|api_?key|access_?key|private_?key|credentials?|auth|cookie|session_?key)(?![a-z])(?![_.-]?(?:count|limit|usage|type|url|uri|endpoint|name|file|path|len|length|expires?|ttl|size|id)s?\b)/i;
 
 /** Deep-redact a JSON-like value: sensitive keys are dropped, strings are scrubbed. */
 export function redactValue(value: unknown, depth = 0): unknown {

@@ -82,7 +82,7 @@ in the documented example. Activity timestamps live in SQLite.
 Node's built-in SQLite driver means zero native dependencies: no compiler
 toolchain at install time and a smaller supply chain. Node 22/24 still label it
 experimental; DevHarness suppresses exactly that one warning
-(`src/database/sqlite.ts`). Minimum Node: 22.13.
+(`src/database/sqlite.ts`). Minimum Node: 22.16 (`DatabaseSync.isTransaction`).
 
 ## Session lifecycle
 

@@ -55,7 +55,8 @@ describe('dashboard', () => {
   it('maps shortcuts to CLI actions', async () => {
     const actions: DashboardAction[] = [];
     const cases: [string, string[]][] = [
-      ['n', ['session', 'start', '--project', 'acme-api', '--account', 'personal']],
+      // No account picked in the dashboard: `session start` will ask.
+      ['n', ['session', 'start', '--project', 'acme-api']],
       ['r', ['session', 'resume', 's-0']],
       ['s', ['security', 'verify']],
       ['c', ['context', 'verify', '--project', 'acme-api']],
@@ -89,5 +90,21 @@ describe('dashboard', () => {
     expect(action).toMatchObject({
       args: ['session', 'start', '--project', 'acme-api', '--account', 'secondary'],
     });
+  });
+});
+
+describe('dashboard resume scope', () => {
+  it('only resumes sessions of the selected project', async () => {
+    let action: DashboardAction | undefined;
+    const other = {
+      ...data,
+      recent: [{ id: 's-9', projectId: 'other', accountId: 'personal', status: 'exited' }],
+    };
+    const ui = render(<Dashboard data={other} color={false} onAction={(a) => (action = a)} />);
+    await tick();
+    ui.stdin.write('r');
+    await tick();
+    expect(action).toBeUndefined();
+    expect(ui.lastFrame()).toContain('No ended session to resume for the selected project');
   });
 });

@@ -1,6 +1,6 @@
 import type { Command } from 'commander';
 import { App } from '../app.js';
-import { paint, type IO } from './io.js';
+import { paint, setSensitiveGuard, type IO } from './io.js';
 import { DevHarnessError, ExitCode, usageError } from '../util/errors.js';
 import { findOnPath, spawnChild, validateExecutable } from '../process/exec.js';
 import { isAbsolute } from 'node:path';
@@ -20,6 +20,7 @@ export function action<A extends unknown[]>(
 ) {
   return async (...args: A): Promise<void> => {
     const app = ctx.makeApp();
+    setSensitiveGuard(() => app.assertOutsideAgentSession());
     try {
       if (opts.requireInit !== false) app.requireInit();
       const code = await fn(app, ...args);
@@ -28,6 +29,7 @@ export function action<A extends unknown[]>(
       reportError(ctx.io, e);
       process.exitCode = e instanceof DevHarnessError ? e.exitCode : ExitCode.GENERAL;
     } finally {
+      setSensitiveGuard(undefined);
       app.close();
     }
   };
@@ -94,8 +96,10 @@ export async function openEditor(app: App, file: string): Promise<number> {
   const spec = (app.env.VISUAL || app.env.EDITOR || 'vi').trim();
   const [cmd, ...rest] = spec.split(/\s+/);
   if (!cmd) throw usageError('No editor configured. Set $EDITOR.');
-  const exe = isAbsolute(cmd) ? validateExecutable(cmd).realPath : findOnPath(cmd, app.env.PATH);
-  if (!exe) throw usageError(`Editor "${cmd}" not found on PATH.`);
+  const found = isAbsolute(cmd) ? cmd : findOnPath(cmd, app.env.PATH);
+  if (!found) throw usageError(`Editor "${cmd}" not found on PATH.`);
+  // Same checks as the agent binary: regular file, not world-writable, owned by you or root.
+  const exe = validateExecutable(found).realPath;
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(app.env)) if (v !== undefined) env[k] = v;
   return new Promise((resolve) => {

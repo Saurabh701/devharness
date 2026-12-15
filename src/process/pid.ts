@@ -53,3 +53,81 @@ export function signalVerified(pid: number, token: string, signal: NodeJS.Signal
     return false;
   }
 }
+
+export interface ProcInfo {
+  pid: number;
+  ppid: number;
+  /** ps state letters; "T" means stopped. */
+  stat: string;
+}
+
+/** Snapshot of all processes visible to this user (pid, parent, state). */
+export function processTable(): Map<number, ProcInfo> {
+  const map = new Map<number, ProcInfo>();
+  try {
+    const out = execFileSync('/bin/ps', ['-A', '-o', 'pid=,ppid=,stat='], {
+      encoding: 'utf8',
+      env: { PATH: '/bin:/usr/bin', LC_ALL: 'C' },
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    for (const line of out.split('\n')) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(\S+)/.exec(line);
+      if (m) map.set(Number(m[1]), { pid: Number(m[1]), ppid: Number(m[2]), stat: m[3]! });
+    }
+  } catch {
+    /* empty table: callers fall back to the root process only */
+  }
+  return map;
+}
+
+/** The root process and every descendant (breadth first, root first). */
+export function processTree(root: number, table = processTable()): ProcInfo[] {
+  const children = new Map<number, number[]>();
+  for (const p of table.values()) {
+    const list = children.get(p.ppid) ?? [];
+    list.push(p.pid);
+    children.set(p.ppid, list);
+  }
+  const out: ProcInfo[] = [];
+  const queue = [root];
+  const seen = new Set<number>();
+  while (queue.length) {
+    const pid = queue.shift()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    out.push(table.get(pid) ?? { pid, ppid: 0, stat: '?' });
+    queue.push(...(children.get(pid) ?? []));
+  }
+  return out;
+}
+
+/** Send a signal to every process in a tree. Returns the PIDs signalled. */
+export function signalTree(root: number, signal: NodeJS.Signals, rootLast = false): number[] {
+  const tree = processTree(root).map((p) => p.pid);
+  const order = rootLast ? [...tree.slice(1), tree[0]!] : tree;
+  const done: number[] = [];
+  for (const pid of order) {
+    try {
+      process.kill(pid, signal);
+      done.push(pid);
+    } catch {
+      /* exited meanwhile */
+    }
+  }
+  return done;
+}
+
+/** PIDs of this process's ancestors (parent first). */
+export function ancestorPids(start = process.ppid, table = processTable()): number[] {
+  const out: number[] = [];
+  let pid = start;
+  for (let i = 0; i < 128 && pid > 1; i++) {
+    out.push(pid);
+    const p = table.get(pid);
+    if (!p) break;
+    pid = p.ppid;
+  }
+  return out;
+}

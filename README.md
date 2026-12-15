@@ -69,7 +69,7 @@ Claude Code.
 
 ## Installation
 
-Requirements: Node.js **22.13+**, Git, macOS or Linux, and Claude Code installed
+Requirements: Node.js **22.16+**, Git, macOS or Linux, and Claude Code installed
 from its [official distribution channel](https://docs.claude.com/en/docs/claude-code/setup).
 DevHarness never downloads or installs agent binaries.
 

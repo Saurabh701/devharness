@@ -24,6 +24,11 @@ export interface Manifest {
   version: 1;
   created_at: string;
   app_version: string;
+  /**
+   * Security mode at the time of the last authorised change. Authenticated by
+   * the HMAC, so hand-editing config.yaml cannot lower the effective mode.
+   */
+  mode?: 'strict' | 'standard';
   entries: IntegrityEntry[];
   hmac: string;
 }
@@ -83,14 +88,47 @@ export function buildManifest(
   key: Buffer,
   files: { path: string; label: string }[],
   appVersion: string,
+  mode: 'strict' | 'standard',
 ): Manifest {
-  const body: Omit<Manifest, 'hmac'> = {
+  return signManifest(key, {
     version: 1,
     created_at: nowIso(),
     app_version: appVersion,
+    mode,
     entries: files.map((f) => ({ path: f.path, label: f.label, sha256: sha256File(f.path) })),
-  };
+  });
+}
+
+export function signManifest(key: Buffer, body: Omit<Manifest, 'hmac'>): Manifest {
   return { ...body, hmac: mac(key, body) };
+}
+
+/** True when the manifest is structurally sound and its HMAC verifies. */
+export function manifestAuthentic(key: Buffer, m: Manifest | null): m is Manifest {
+  if (!m || !isManifestShape(m)) return false;
+  const { hmac, ...body } = m;
+  const expected = Buffer.from(mac(key, body), 'utf8');
+  const given = Buffer.from(hmac, 'utf8');
+  // Compare byte lengths (not string lengths) before timingSafeEqual.
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+function isManifestShape(m: unknown): m is Manifest {
+  if (!m || typeof m !== 'object') return false;
+  const o = m as Record<string, unknown>;
+  return (
+    typeof o.hmac === 'string' &&
+    typeof o.app_version === 'string' &&
+    Array.isArray(o.entries) &&
+    o.entries.every(
+      (e: unknown) =>
+        !!e &&
+        typeof e === 'object' &&
+        typeof (e as IntegrityEntry).path === 'string' &&
+        typeof (e as IntegrityEntry).label === 'string' &&
+        (typeof (e as IntegrityEntry).sha256 === 'string' || (e as IntegrityEntry).sha256 === null),
+    )
+  );
 }
 
 export function writeManifest(file: string, m: Manifest): void {
@@ -115,16 +153,19 @@ export function verifyManifest(key: Buffer, m: Manifest | null): IntegrityResult
       findings: [{ path: '(manifest)', label: 'integrity manifest', problem: 'missing' }],
     };
   }
-  const { hmac, ...body } = m;
-  const expected = mac(key, body);
-  const manifestValid =
-    typeof hmac === 'string' &&
-    hmac.length === expected.length &&
-    timingSafeEqual(Buffer.from(hmac), Buffer.from(expected));
+  if (!isManifestShape(m)) {
+    return {
+      ok: false,
+      manifestValid: false,
+      checked: 0,
+      findings: [{ path: '(manifest)', label: 'integrity manifest', problem: 'modified' }],
+    };
+  }
+  const manifestValid = manifestAuthentic(key, m);
   const findings: IntegrityFinding[] = [];
   if (!manifestValid)
     findings.push({ path: '(manifest)', label: 'integrity manifest', problem: 'modified' });
-  for (const e of m.entries ?? []) {
+  for (const e of m.entries) {
     const actual = sha256File(e.path);
     if (actual === e.sha256) continue;
     if (actual === 'not-a-regular-file')
@@ -134,7 +175,7 @@ export function verifyManifest(key: Buffer, m: Manifest | null): IntegrityResult
       findings.push({ path: e.path, label: e.label, problem: 'unexpected' });
     else findings.push({ path: e.path, label: e.label, problem: 'modified' });
   }
-  return { ok: findings.length === 0, manifestValid, findings, checked: m.entries?.length ?? 0 };
+  return { ok: findings.length === 0, manifestValid, findings, checked: m.entries.length };
 }
 
 export const relativeLabel = (base: string, p: string) => relative(base, p) || p;

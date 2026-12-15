@@ -98,7 +98,7 @@ export function registerContext(program: Command, ctx: CliContext): void {
                   ? paint(io, 'yellow', 'warn ')
                   : paint(io, 'dim', 'info ');
             io.out(
-              `${tag} ${f.file}: ${f.message}${f.injection ? `\n        ${f.injection.excerpt}` : ''}`,
+              `${tag} ${untrusted(f.file)}: ${untrusted(f.message)}${f.injection ? `\n        ${f.injection.excerpt}` : ''}`,
             );
           }
         }

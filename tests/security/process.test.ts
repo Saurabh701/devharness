@@ -72,3 +72,34 @@ describe('PID ownership', () => {
     expect(isSameProcess(child.pid!, token)).toBe(false);
   });
 });
+
+describe('git config neutralisation', () => {
+  it('blanks program-valued repo-local keys in both -z output formats, leaving global ones', async () => {
+    const { neutralisingOverrides } = await import('../../src/worktrees/git.js');
+    const alternating = [
+      'global',
+      'filter.lfs.process',
+      'local',
+      'filter.x.clean',
+      'local',
+      'diff.y.textconv',
+      'local',
+      'user.name',
+      'worktree',
+      'gpg.ssh.program',
+      '',
+    ].join('\0');
+    expect(neutralisingOverrides(alternating)).toEqual([
+      '-c',
+      'filter.x.clean=',
+      '-c',
+      'diff.y.textconv=',
+      '-c',
+      'gpg.ssh.program=',
+    ]);
+    expect(neutralisingOverrides('local\tmerge.z.driver\0global\tfilter.lfs.smudge\0')).toEqual([
+      '-c',
+      'merge.z.driver=',
+    ]);
+  });
+});

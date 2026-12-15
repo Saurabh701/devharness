@@ -32,6 +32,9 @@ describe('prompt-injection tripwire', () => {
 
   it('makes excerpts and untrusted output terminal-safe', () => {
     expect(sanitizeExcerpt('a\u202Eb\u001b[31m')).toBe('a\\u202eb\\u001b[31m');
-    expect(stripAnsi('\u001b[2J\u001b]0;title\u0007hello')).toBe('hello');
+    // Control sequences are shown as visible escapes, never passed to the terminal.
+    expect(stripAnsi('\u001b[2J\u001b]0;title\u0007hello')).toBe(
+      '\\u001b[2J\\u001b]0;title\\u0007hello',
+    );
   });
 });

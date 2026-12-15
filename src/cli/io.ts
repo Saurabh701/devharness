@@ -5,8 +5,7 @@
 import { createInterface } from 'node:readline/promises';
 import { styleText } from 'node:util';
 import { cancelled, securityBlocked } from '../util/errors.js';
-import { stripAnsi } from '../security/injection.js';
-import { MARKER_RE } from '../security/canary.js';
+import { escapeControls, maskMarkers } from '../security/injection.js';
 
 export interface IO {
   out(line?: string): void;
@@ -48,10 +47,13 @@ export function paint(io: IO, style: Style, text: string): string {
   return io.color ? styleText(style, text) : text;
 }
 
-/** Print text that came from an untrusted source (repository, agent output). */
+/**
+ * Print text that came from an untrusted source (repository, agent output,
+ * event details). Control characters become visible escapes and canary
+ * markers are masked.
+ */
 export function untrusted(text: string): string {
-  // Canary markers are never echoed: a terminal transcript must not spread them.
-  return stripAnsi(text).replace(MARKER_RE, '[DEVHARNESS CANARY MARKER]');
+  return maskMarkers(escapeControls(text));
 }
 
 export interface ConfirmOptions {
@@ -61,6 +63,12 @@ export interface ConfirmOptions {
   sensitive?: boolean;
   /** Word the user must type for sensitive confirmations. */
   typed?: string;
+}
+
+let sensitiveGuard: (() => void) | undefined;
+/** Installed by the CLI action wrapper; run before every sensitive confirmation. */
+export function setSensitiveGuard(fn: (() => void) | undefined): void {
+  sensitiveGuard = fn;
 }
 
 /**
@@ -73,6 +81,7 @@ export async function confirm(
   opts: ConfirmOptions = {},
 ): Promise<boolean> {
   if (opts.sensitive) {
+    sensitiveGuard?.();
     if (!io.interactive)
       throw securityBlocked(
         `${question}\nThis is a sensitive operation in STRICT mode and needs interactive confirmation.`,

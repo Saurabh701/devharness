@@ -1,12 +1,24 @@
 /**
  * Minimal, hardened Git CLI wrapper.
  *
- * Repository configuration is untrusted input. Every invocation disables
- * the config-driven execution paths that read-only commands can otherwise
- * trigger (fsmonitor, hooks, external diff, textconv, pager). DevHarness never
- * commits, pushes, resets or deletes branches.
+ * Repository configuration is untrusted input (a repository can arrive with
+ * its .git/ directory, and an agent can edit .git/config). Every invocation:
+ *  - disables fixed execution paths: fsmonitor, hooks, pager, external diff,
+ *    signature verification (gpg programs);
+ *  - reads the repository-local config first and blanks every key that names
+ *    a program (filter drivers, textconv, diff/merge drivers, ...) with an
+ *    empty `-c key=` override, which git treats as "no driver".
+ * Driver keys from the user's own global/system config are left alone (they
+ * are the user's choice, e.g. Git LFS). DevHarness never commits, pushes,
+ * resets or deletes branches.
  */
-import { findOnPath, minimalEnv, runCapture, type RunResult } from '../process/exec.js';
+import {
+  findOnPath,
+  minimalEnv,
+  runCapture,
+  validateExecutable,
+  type RunResult,
+} from '../process/exec.js';
 import { DevHarnessError, ExitCode, usageError } from '../util/errors.js';
 
 const HARDENING = [
@@ -20,20 +32,67 @@ const HARDENING = [
   'diff.external=',
   '-c',
   'protocol.file.allow=user',
+  '-c',
+  'log.showSignature=false',
+  '-c',
+  'gpg.program=',
+  '-c',
+  'gpg.openpgp.program=',
+  '-c',
+  'gpg.x509.program=',
+  '-c',
+  'gpg.ssh.program=',
+  '-c',
+  'core.sshCommand=',
+  '-c',
+  'core.askPass=',
 ];
+
+/** Config keys whose value is a command git may run during local operations. */
+const EXECUTABLE_KEY_RE =
+  /^(filter\..+\.(clean|smudge|process)|diff\..+\.(textconv|command)|merge\..+\.driver|gpg(\..+)?\.program|core\.(fsmonitor|sshcommand|askpass|editor|hookspath|alternaterefscommand|gitproxy)|sequence\.editor|credential\..*helper|uploadpack\.packobjectshook|pager\..+|alias\..+)$/i;
+
+const SCOPES = new Set(['system', 'global', 'local', 'worktree', 'command', 'unknown']);
+
+/** `-c key=` overrides that neutralise program-valued keys in repo-local config. */
+export function neutralisingOverrides(configList: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  // `--show-scope --name-only -z` emits alternating NUL-separated tokens
+  // (scope, key); some git versions emit "scope<TAB>key" instead. Accept both.
+  const pairs: [string, string][] = [];
+  const tokens = configList.split('\0');
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    const tab = t.indexOf('\t');
+    if (tab > 0 && SCOPES.has(t.slice(0, tab))) pairs.push([t.slice(0, tab), t.slice(tab + 1)]);
+    else if (SCOPES.has(t) && i + 1 < tokens.length) pairs.push([t, tokens[++i]!]);
+  }
+  for (const [scope, rawKey] of pairs) {
+    const key = rawKey.trim();
+    if (scope !== 'local' && scope !== 'worktree') continue;
+    if (!EXECUTABLE_KEY_RE.test(key) || seen.has(key.toLowerCase())) continue;
+    // Keys with fixed overrides above stay as they are.
+    if (/^core\.(fsmonitor|hookspath)$/i.test(key)) continue;
+    seen.add(key.toLowerCase());
+    out.push('-c', `${key}=`);
+  }
+  return out;
+}
 
 export class Git {
   private exe: string | null = null;
 
   path(): string {
     if (!this.exe) {
-      this.exe = findOnPath('git');
-      if (!this.exe)
+      const found = findOnPath('git');
+      if (!found)
         throw new DevHarnessError(
           'git was not found on PATH.',
           ExitCode.DEPENDENCY_MISSING,
           'Install Git.',
         );
+      this.exe = validateExecutable(found).realPath;
     }
     return this.exe;
   }
@@ -42,12 +101,17 @@ export class Git {
     return findOnPath('git') !== null;
   }
 
-  run(cwd: string, args: string[], timeoutMs = 30_000): Promise<RunResult> {
-    return runCapture(this.path(), [...HARDENING, ...args], {
-      cwd,
-      env: minimalEnv({ GIT_PAGER: 'cat', GIT_OPTIONAL_LOCKS: '0' }),
-      timeoutMs,
-    });
+  async run(cwd: string, args: string[], timeoutMs = 30_000): Promise<RunResult> {
+    const env = minimalEnv({ GIT_PAGER: 'cat', GIT_OPTIONAL_LOCKS: '0' });
+    // Reading config never executes anything; re-read on every call because an
+    // agent may change .git/config while DevHarness is running.
+    const cfg = await runCapture(
+      this.path(),
+      [...HARDENING, 'config', '--list', '--show-scope', '--name-only', '--includes', '-z'],
+      { cwd, env, timeoutMs: 10_000 },
+    );
+    const extra = cfg.code === 0 ? neutralisingOverrides(cfg.stdout) : [];
+    return runCapture(this.path(), [...HARDENING, ...extra, ...args], { cwd, env, timeoutMs });
   }
 
   async ok(cwd: string, args: string[]): Promise<string> {
@@ -84,8 +148,27 @@ export class Git {
   }
 
   async status(cwd: string): Promise<string[]> {
-    const r = await this.run(cwd, ['status', '--porcelain=v1', '--untracked-files=normal']);
-    return r.code === 0 ? r.stdout.split('\n').filter(Boolean) : [];
+    try {
+      return await this.statusOrThrow(cwd);
+    } catch {
+      return [];
+    }
+  }
+
+  /** Like status(), but fails closed: for decisions such as "is it safe to remove?". */
+  async statusOrThrow(cwd: string, ignored = false): Promise<string[]> {
+    const r = await this.run(cwd, [
+      'status',
+      '--porcelain=v1',
+      '--untracked-files=normal',
+      ...(ignored ? ['--ignored=matching'] : []),
+    ]);
+    if (r.code !== 0)
+      throw new DevHarnessError(
+        `git status failed in ${cwd}: ${r.stderr.trim().split('\n')[0] ?? ''}`,
+        ExitCode.GENERAL,
+      );
+    return r.stdout.split('\n').filter(Boolean);
   }
 
   async diffStat(cwd: string, base?: string | null): Promise<string> {

@@ -14,11 +14,12 @@
  * starting, stopping or crashing one never affects another.
  */
 import { readFileSync, statSync, openSync, readSync, closeSync } from 'node:fs';
+import { join } from 'node:path';
 import type { ChildProcess } from 'node:child_process';
 import type { App } from '../app.js';
 import type { LaunchPlan, SessionService } from './service.js';
 import { spawnChild } from '../process/exec.js';
-import { isAlive, processStartToken } from '../process/pid.js';
+import { isAlive, processStartToken, processTree, signalTree } from '../process/pid.js';
 import { SessionMonitor, type MonitorAlert } from '../security/monitor.js';
 import type { SecurityEvent } from '../security/events.js';
 import { Git } from '../worktrees/git.js';
@@ -68,6 +69,8 @@ export class Supervisor {
   private paused = false;
   private stopRequested = false;
   private killTimer: NodeJS.Timeout | undefined;
+  private pauseWatch: NodeJS.Timeout | undefined;
+  private pauseTamperReported = false;
   private events: SecurityEvent[] = [];
   private decisionChain: Promise<void> = Promise.resolve();
   private pendingDecision: AbortController | undefined;
@@ -136,6 +139,7 @@ export class Supervisor {
       withheldEnvNames: plan.withheldEnv.length,
     });
 
+    const settingsBefore = app.provider.executableSettingsDigest(plan.profileDir);
     const child = spawnChild(plan.executable, plan.args, {
       cwd: plan.cwd,
       env: plan.env,
@@ -153,12 +157,10 @@ export class Supervisor {
     process.on('SIGHUP', onTerm);
     const onExit = () => {
       if (child.pid && isAlive(child.pid) && child.exitCode === null) {
-        try {
-          process.kill(child.pid, 'SIGTERM');
-          if (this.paused) process.kill(child.pid, 'SIGCONT');
-        } catch {
-          /* ignore */
-        }
+        // Take the whole agent process tree down with the supervisor, so no
+        // descendant is left running (or a paused one left frozen).
+        signalTree(child.pid, 'SIGTERM');
+        if (this.paused) signalTree(child.pid, 'SIGCONT');
       }
     };
     process.on('exit', onExit);
@@ -166,6 +168,7 @@ export class Supervisor {
     const monitor = new SessionMonitor(app, {
       profileDir: plan.profileDir,
       nativeSessionId: plan.nativeSessionId,
+      cwd: plan.cwd,
       ...(this.hooks.monitorIntervalMs ? { intervalMs: this.hooks.monitorIntervalMs } : {}),
       onAlert: (a) => this.onAlert(plan, a),
     });
@@ -200,8 +203,31 @@ export class Supervisor {
     process.off('SIGHUP', onTerm);
     process.off('exit', onExit);
 
+    // Hooks, helpers or env added to the account's own settings during the
+    // session would run in every later session of that account.
+    const settingsAfter = app.provider.executableSettingsDigest(plan.profileDir);
+    if (settingsBefore?.digest !== settingsAfter?.digest) {
+      this.events.push(
+        app.events.record({
+          severity: 'high',
+          type: 'account.settings_changed',
+          summary: `Program-running settings of account "${plan.accountId}" changed during session ${plan.id} (keys: ${settingsAfter?.keys.join(', ') || 'none'}). They apply to every later session of this account.`,
+          details: {
+            key: `account-settings:${plan.accountId}:${settingsAfter?.digest ?? 'unreadable'}`,
+            file: join(plan.profileDir, 'settings.json'),
+            keysBefore: settingsBefore?.keys ?? null,
+            keysAfter: settingsAfter?.keys ?? null,
+          },
+          projectId: plan.project.id,
+          sessionId: plan.id,
+          accountId: plan.accountId,
+          evidenceFiles: [join(plan.profileDir, 'settings.json')],
+        }),
+      );
+    }
+
     // Usage limits are reported, never acted upon: no automatic account switching.
-    const transcript = app.provider.findTranscript(plan.profileDir, plan.nativeSessionId);
+    const transcript = app.provider.findTranscript(plan.profileDir, plan.nativeSessionId, plan.cwd);
     const usageLimitSeen = transcript ? app.provider.detectUsageLimit(readTail(transcript)) : false;
 
     const headEnd = isGit ? await git.head(plan.cwd) : null;
@@ -307,17 +333,23 @@ export class Supervisor {
     this.stopRequested = true;
     const c = this.child;
     if (!c?.pid || c.exitCode !== null) return;
-    try {
-      process.kill(c.pid, 'SIGTERM');
-      if (this.paused) process.kill(c.pid, 'SIGCONT');
-    } catch {
-      /* already gone */
+    this.stopPauseWatch();
+    // Signal the agent and everything it started (tools, shells, MCP servers).
+    const tree = processTree(c.pid).map((p) => p.pid);
+    for (const pid of tree) {
+      try {
+        process.kill(pid, 'SIGTERM');
+        if (this.paused) process.kill(pid, 'SIGCONT');
+      } catch {
+        /* already gone */
+      }
     }
-    this.app.audit.record('session.signal', { signal: sig });
+    this.app.audit.record('session.signal', { signal: sig, processes: tree.length });
     this.killTimer = setTimeout(() => {
-      if (c.pid && c.exitCode === null) {
+      for (const pid of tree) {
+        if (pid === c.pid && c.exitCode !== null) continue;
         try {
-          process.kill(c.pid, 'SIGKILL');
+          process.kill(pid, 'SIGKILL');
         } catch {
           /* ignore */
         }
@@ -343,6 +375,16 @@ export class Supervisor {
         excerpt: `transcript: ${a.transcript}\n${excerpt}`,
       });
       if (e) recorded = [e];
+    } else if (a.kind === 'error') {
+      recorded = [
+        this.app.events.record({
+          severity: 'high',
+          type: 'monitor.error',
+          summary: `Security monitoring for session ${plan.id} failed: ${a.message.slice(0, 200)}`,
+          details: { key: `monitor-error:${plan.id}` },
+          ...ctx,
+        }),
+      ];
     } else if (a.kind === 'integrity') {
       if (!this.app.events.hasOpen('integrity.mismatch', 'integrity'))
         recorded = [
@@ -361,17 +403,68 @@ export class Supervisor {
       this.decisionChain = this.decisionChain.then(() => this.pauseAndAsk(plan, pauseWorthy));
   }
 
+  /**
+   * While paused, check every 500 ms that the agent and all its descendants are
+   * still stopped. Anything that was continued by someone other than the user
+   * (e.g. a helper the agent started earlier running `kill -CONT`) is stopped
+   * again and reported once as a critical event.
+   */
+  private startPauseWatch(plan: LaunchPlan, root: number): void {
+    this.stopPauseWatch();
+    this.pauseTamperReported = false;
+    this.pauseWatch = setInterval(() => {
+      if (!this.paused) return;
+      const running = processTree(root).filter((p) => p.stat !== '?' && !p.stat.startsWith('T'));
+      if (!running.length) return;
+      signalTree(root, 'SIGSTOP');
+      if (this.pauseTamperReported) return;
+      this.pauseTamperReported = true;
+      const e = this.app.events.record({
+        severity: 'critical',
+        type: 'session.pause_tampered',
+        summary: `A process of paused session ${plan.id} was resumed without your decision; it was stopped again.`,
+        details: {
+          key: `pause-tamper:${plan.id}`,
+          pids: running.map((p) => p.pid),
+        },
+        projectId: plan.project.id,
+        sessionId: plan.id,
+        accountId: plan.accountId,
+      });
+      this.events.push(e);
+      process.stderr.write(
+        `\r\n[DevHarness] CRITICAL: something resumed the paused agent (event ${e.id}). It was stopped again.\r\n`,
+      );
+    }, 500);
+    this.pauseWatch.unref();
+  }
+
+  private stopPauseWatch(): void {
+    if (this.pauseWatch) clearInterval(this.pauseWatch);
+    this.pauseWatch = undefined;
+  }
+
   private async pauseAndAsk(plan: LaunchPlan, event: SecurityEvent): Promise<void> {
     const c = this.child;
     if (!c?.pid || c.exitCode !== null || this.paused) return;
+    const root = c.pid;
+    // Stop the agent first (so it cannot start anything new), then every
+    // descendant. Repeat once to catch processes forked in between.
     try {
-      process.kill(c.pid, 'SIGSTOP');
+      process.kill(root, 'SIGSTOP');
     } catch {
       return;
     }
+    signalTree(root, 'SIGSTOP');
+    const frozen = signalTree(root, 'SIGSTOP');
     this.paused = true;
     this.update(plan.id, { status: 'paused' });
-    this.app.audit.record('session.pause', { session: plan.id, event: event.id });
+    this.app.audit.record('session.pause', {
+      session: plan.id,
+      event: event.id,
+      processes: frozen.length,
+    });
+    this.startPauseWatch(plan, root);
     const err = (l: string) => process.stderr.write(l + '\r\n');
     err('');
     err('\u0007==================== DEVHARNESS SECURITY ALERT ====================');
@@ -381,7 +474,11 @@ export class Supervisor {
     err(`Event ${event.id} [${event.severity}] ${event.summary}`);
     if (event.evidenceDir) err(`Evidence preserved in: ${event.evidenceDir}`);
     err(`Investigate from another terminal: devharness security events show ${event.id}`);
-    err('Press [r] to resume the agent or [t] to terminate it.');
+    err(
+      this.app.strict
+        ? 'Type "resume" or "terminate" here and press Enter.'
+        : 'Press [r] to resume the agent or [t] to terminate it.',
+    );
     err(
       `(Or from another terminal: devharness security events ack ${event.id} --resume | --terminate)`,
     );
@@ -389,13 +486,15 @@ export class Supervisor {
 
     const abort = new AbortController();
     this.pendingDecision = abort;
-    const decide = this.hooks.decide ?? ((e, s) => defaultDecide(this.app, e, s));
+    const decide =
+      this.hooks.decide ?? ((e, s) => defaultDecide(this.app, e, s, { typed: this.app.strict }));
     let decision: PauseDecision;
     try {
       decision = await decide(event, abort.signal);
     } finally {
       abort.abort();
     }
+    this.stopPauseWatch();
     if (c.exitCode !== null) return;
     if (this.app.events.get(event.id)?.status === 'open')
       this.app.events.acknowledge(event.id, `${decision} (decided at the paused session prompt)`);
@@ -405,9 +504,10 @@ export class Supervisor {
       this.requestStop('SIGTERM');
       return;
     }
+    // Descendants first, the agent last; then ask its TUI to redraw.
+    signalTree(root, 'SIGCONT', true);
     try {
-      process.kill(c.pid, 'SIGCONT');
-      process.kill(c.pid, 'SIGWINCH'); // ask the TUI to redraw
+      process.kill(root, 'SIGWINCH');
     } catch {
       /* gone */
     }
@@ -418,13 +518,16 @@ export class Supervisor {
 }
 
 /**
- * Wait for a decision either from a keypress on the controlling terminal or
- * from `devharness security events ack <id> --resume|--terminate`.
+ * Wait for a decision either from the controlling terminal or from
+ * `devharness security events ack <id>`. In STRICT mode (typed) the user must
+ * type the whole word and press Enter, so a stray keystroke meant for the agent
+ * cannot resume it; pending input is discarded first.
  */
 export function defaultDecide(
   app: App,
   event: SecurityEvent,
   signal: AbortSignal,
+  opts: { typed?: boolean } = {},
 ): Promise<PauseDecision> {
   return new Promise((resolve) => {
     let done = false;
@@ -439,10 +542,34 @@ export function defaultDecide(
       resolve(d);
     };
     const stdin = process.stdin;
+    const armedAt = Date.now();
+    let typed = '';
     const onData = (b: Buffer) => {
-      const k = b.toString('utf8').toLowerCase();
-      if (k === 'r') finish('resume');
-      else if (k === 't' || k === '\u0003') finish('terminate');
+      // Ignore input that was already buffered when the alert appeared.
+      if (Date.now() - armedAt < 300) return;
+      const s = b.toString('utf8');
+      if (s.includes('\u0003')) return finish('terminate');
+      if (!opts.typed) {
+        const k = s.toLowerCase();
+        if (k === 'r') finish('resume');
+        else if (k === 't') finish('terminate');
+        return;
+      }
+      for (const ch of s) {
+        if (ch === '\r' || ch === '\n') {
+          const word = typed.trim().toLowerCase();
+          typed = '';
+          process.stderr.write('\r\n');
+          if (word === 'resume') return finish('resume');
+          if (word === 'terminate') return finish('terminate');
+          process.stderr.write('Type "resume" or "terminate" and press Enter: ');
+        } else if (ch === '\u007f' || ch === '\b') {
+          typed = typed.slice(0, -1);
+        } else if (ch >= ' ' && typed.length < 20) {
+          typed += ch;
+          process.stderr.write(ch);
+        }
+      }
     };
     if (stdin.isTTY) {
       // The paused agent had the terminal in raw mode; keep it that way so the
@@ -453,8 +580,9 @@ export function defaultDecide(
     }
     const poll = setInterval(() => {
       const e = app.events.get(event.id);
+      // Resolutions are written as "<decision>: <note>"; only the prefix counts.
       if (e && e.status === 'acknowledged')
-        finish(/terminate/i.test(e.resolution ?? '') ? 'terminate' : 'resume');
+        finish(/^terminate\b/i.test(e.resolution ?? '') ? 'terminate' : 'resume');
     }, 1000);
     signal.addEventListener('abort', () => finish('terminate'));
   });

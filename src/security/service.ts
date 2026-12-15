@@ -26,6 +26,7 @@ import {
   findMarkers,
   MARKER_PREFIX,
   scanFileIncremental,
+  scanWholeFile,
   type Canary,
   type CanaryFinding,
   type MarkerHit,
@@ -49,7 +50,13 @@ export interface SecurityStatus {
 }
 
 export interface VerifyReport extends SecurityStatus {
-  markerSightings: { where: string; hits: MarkerHit[]; sessionId?: string; projectId?: string }[];
+  /** Hits without the marker value itself: reports must never repeat a marker. */
+  markerSightings: {
+    where: string;
+    hits: Omit<MarkerHit, 'marker'>[];
+    sessionId?: string;
+    projectId?: string;
+  }[];
   newEvents: SecurityEvent[];
 }
 
@@ -116,8 +123,19 @@ export class SecurityService {
   ): SecurityEvent[] {
     const out: SecurityEvent[] = [];
     for (const f of findings) {
-      const key = `canary-file:${f.canaryId}:${f.kind}`;
-      if (this.app.events.hasOpen(`canary.${f.kind}`, key)) continue;
+      // High-confidence findings are deduplicated while open. Low-confidence ones
+      // are stored acknowledged, so they are keyed by their observation instead
+      // (one record per distinct access time, not one per verify run).
+      const key =
+        f.confidence === 'high'
+          ? `canary-file:${f.canaryId}:${f.kind}`
+          : `canary-file:${f.canaryId}:${f.kind}:${f.detail}`;
+      if (
+        f.confidence === 'high'
+          ? this.app.events.hasOpen(`canary.${f.kind}`, key)
+          : this.app.events.hasAny(`canary.${f.kind}`, key)
+      )
+        continue;
       const severity = f.confidence === 'high' ? 'high' : 'low';
       out.push(
         this.app.events.record({
@@ -125,7 +143,9 @@ export class SecurityService {
           type: `canary.${f.kind}`,
           summary: `Canary ${f.canaryId}: ${f.detail}`,
           details: { key, path: f.path, confidence: f.confidence },
-          projectId: ctx.projectId ?? null,
+          // Canaries guard every account: their events are global so they block
+          // (and pause) sessions in all projects, not only the one that saw them.
+          projectId: null,
           sessionId: ctx.sessionId ?? null,
           accountId: ctx.accountId ?? null,
           evidenceFiles: existsSync(f.path) ? [f.path] : [],
@@ -193,7 +213,7 @@ export class SecurityService {
       // Transcripts of sessions DevHarness launched (read-only).
       const sessions = this.app.db
         .prepare(
-          'SELECT id, project_id, account_id, native_session_id FROM sessions WHERE native_session_id IS NOT NULL ORDER BY started_at DESC LIMIT 200',
+          'SELECT id, project_id, account_id, native_session_id, cwd FROM sessions WHERE native_session_id IS NOT NULL ORDER BY started_at DESC LIMIT 200',
         )
         .all() as Row[];
       const seen = new Set<string>();
@@ -202,13 +222,12 @@ export class SecurityService {
         if (seen.has(nid)) continue;
         seen.add(nid);
         const accountDir = join(this.app.paths.accounts, String(s.account_id));
-        const t = this.app.provider.findTranscript(accountDir, nid);
-        if (!t) continue;
-        const { hits } = scanFileIncremental(t, 0, markers, 64 * 1024 * 1024);
-        if (hits.length) {
+        for (const t of this.app.provider.transcriptFiles(accountDir, nid, String(s.cwd))) {
+          const hits = scanWholeFile(t, markers);
+          if (!hits.length) continue;
           sightings.push({
             where: `transcript of session ${String(s.id)}`,
-            hits,
+            hits: publicHits(hits),
             sessionId: String(s.id),
             projectId: String(s.project_id),
           });
@@ -233,7 +252,7 @@ export class SecurityService {
           }
           const hits = findMarkers(text, markers);
           if (hits.length) {
-            sightings.push({ where: f, hits, projectId: String(p.id) });
+            sightings.push({ where: f, hits: publicHits(hits), projectId: String(p.id) });
             this.recordMarkerSighting(f, hits, { projectId: String(p.id) });
           }
         }
@@ -364,7 +383,7 @@ function listMarkdown(dir: string): string[] {
       const st = lstatSync(p, { throwIfNoEntry: false });
       if (!st) continue;
       if (st.isDirectory()) walk(p, depth + 1);
-      else if (st.isFile() && n.endsWith('.md')) out.push(p);
+      else if (st.isFile() && !n.endsWith('.lock')) out.push(p);
     }
   };
   walk(dir, 0);
@@ -385,4 +404,8 @@ function safeStat(p: string) {
   } catch {
     return null;
   }
+}
+
+function publicHits(hits: MarkerHit[]): Omit<MarkerHit, 'marker'>[] {
+  return hits.map(({ canaryId, line }) => ({ canaryId, line }));
 }

@@ -10,6 +10,8 @@
  *
  * DevHarness never reads, copies or modifies credential files or keychain items.
  */
+import { readFileNoFollow } from '../security/fs-safe.js';
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentProvider, SafeAuthStatus, SessionLaunch } from './types.js';
@@ -58,6 +60,49 @@ export function parseAuthStatus(stdout: string): SafeAuthStatus {
 
 const USAGE_LIMIT_RE =
   /(usage limit reached|you(?:'|’)ve (?:hit|reached) your (?:usage )?limit|limit will reset at|rate_limit_error|5-hour limit reached|weekly limit reached)/i;
+
+/** Profile settings keys that cause Claude Code to run programs or change its environment. */
+const EXECUTABLE_SETTINGS_KEYS = [
+  'hooks',
+  'statusLine',
+  'apiKeyHelper',
+  'awsAuthRefresh',
+  'awsCredentialExport',
+  'otelHeadersHelper',
+  'env',
+  'enabledMcpjsonServers',
+  'mcpServers',
+] as const;
+
+/** Claude Code stores transcripts in a folder named after the working directory. */
+export function encodeProjectDir(cwd: string): string {
+  return cwd.replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+function isRealDir(p: string): boolean {
+  try {
+    return lstatSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isRealFile(p: string): boolean {
+  try {
+    return lstatSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function collectJsonl(dir: string, out: string[], depth: number): void {
+  if (depth < 0 || !isRealDir(dir)) return;
+  for (const name of readdirSync(dir).sort()) {
+    const p = join(dir, name);
+    if (isRealDir(p)) collectJsonl(p, out, depth - 1);
+    else if (name.endsWith('.jsonl') && isRealFile(p)) out.push(p);
+  }
+}
 
 export class ClaudeCodeProvider implements AgentProvider {
   readonly id = 'claude-code';
@@ -119,15 +164,56 @@ export class ClaudeCodeProvider implements AgentProvider {
     return args;
   }
 
-  findTranscript(profileDir: string, nativeSessionId: string): string | null {
-    if (!UUID_RE.test(nativeSessionId)) return null;
+  /** The main transcript: the one in the folder for `cwd` when known, else the first found. */
+  findTranscript(profileDir: string, nativeSessionId: string, cwd?: string): string | null {
+    const files = this.transcriptFiles(profileDir, nativeSessionId, cwd);
+    return files.find((f) => f.endsWith(`${nativeSessionId}.jsonl`)) ?? null;
+  }
+
+  /**
+   * Every transcript file that belongs to a native session: the main transcript
+   * (the expected folder first) plus subagent/sidechain transcripts stored under
+   * `<folder>/<id>/`. Security scans use all of them, so a decoy file planted in
+   * another folder cannot hide the real transcript. Symlinks are never followed.
+   */
+  transcriptFiles(profileDir: string, nativeSessionId: string, cwd?: string): string[] {
+    if (!UUID_RE.test(nativeSessionId)) return [];
     const projects = join(profileDir, 'projects');
-    if (!existsSync(projects)) return null;
-    for (const d of readdirSync(projects)) {
-      const p = join(projects, d, `${nativeSessionId}.jsonl`);
-      if (existsSync(p) && lstatSync(p).isFile()) return p;
+    if (!isRealDir(projects)) return [];
+    const expected = cwd ? encodeProjectDir(cwd) : null;
+    const dirs = readdirSync(projects)
+      .filter((d) => isRealDir(join(projects, d)))
+      .sort((a, b) => (a === expected ? -1 : b === expected ? 1 : a.localeCompare(b)));
+    const out: string[] = [];
+    for (const d of dirs) {
+      const main = join(projects, d, `${nativeSessionId}.jsonl`);
+      if (isRealFile(main)) out.push(main);
+      collectJsonl(join(projects, d, nativeSessionId), out, 4);
     }
-    return null;
+    return out;
+  }
+
+  /**
+   * Digest of the profile settings that make Claude Code run programs (hooks,
+   * status line, credential helpers, environment). Claude Code rewrites other
+   * keys itself during normal use; these should only change by your hand.
+   * Returns key names only, never values.
+   */
+  executableSettingsDigest(profileDir: string): { digest: string; keys: string[] } | null {
+    const f = join(profileDir, 'settings.json');
+    if (!isRealFile(f)) return { digest: 'absent', keys: [] };
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(readFileNoFollow(f, 1024 * 1024)) as Record<string, unknown>;
+    } catch {
+      return null; // unreadable or invalid: reported by the caller
+    }
+    const picked: Record<string, unknown> = {};
+    for (const k of EXECUTABLE_SETTINGS_KEYS) if (k in parsed) picked[k] = parsed[k];
+    return {
+      digest: createHash('sha256').update(JSON.stringify(picked)).digest('hex'),
+      keys: Object.keys(picked),
+    };
   }
 
   projectSettingsFiles(cwd: string): string[] {

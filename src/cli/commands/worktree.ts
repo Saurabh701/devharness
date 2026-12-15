@@ -1,6 +1,6 @@
 import type { Command } from 'commander';
 import { action, json, yesOpt, type CliContext } from '../shared.js';
-import { paint, requireConfirm, table } from '../io.js';
+import { paint, requireConfirm, table, untrusted } from '../io.js';
 import { ProjectService } from '../../projects/service.js';
 import { WorktreeService } from '../../worktrees/service.js';
 
@@ -112,11 +112,14 @@ export function registerWorktree(program: Command, ctx: CliContext): void {
           `Remove worktree "${name}" at ${i.worktree.path}? Branch ${i.worktree.branch} is kept.`,
           { assumeYes: opts.yes },
         );
-        if (opts.force && i.dirty.length)
-          await requireConfirm(io, `${i.dirty.length} uncommitted change(s) will be LOST.`, {
-            sensitive: true,
-            typed: name,
-          });
+        if (opts.force && (i.dirty.length || i.ignored.length)) {
+          for (const f of i.ignored.slice(0, 10)) io.out(`  ignored: ${untrusted(f)}`);
+          await requireConfirm(
+            io,
+            `${i.dirty.length} uncommitted change(s) and ${i.ignored.length} ignored file(s) will be LOST.`,
+            { sensitive: true, typed: name },
+          );
+        }
         await svc.remove(p, name, !!opts.force);
         io.out(`Removed worktree "${name}". Branch ${i.worktree.branch} still exists.`);
       },

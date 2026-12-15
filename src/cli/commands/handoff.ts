@@ -1,3 +1,5 @@
+import { readFileNoFollow } from '../../security/fs-safe.js';
+import { sha256 } from '../../security/integrity.js';
 import type { Command } from 'commander';
 import { action, chooseAccount, json, openEditor, yesOpt, type CliContext } from '../shared.js';
 import { paint, requireConfirm, table, untrusted, type IO } from '../io.js';
@@ -284,7 +286,21 @@ export function registerHandoff(program: Command, ctx: CliContext): void {
             context: true,
             handoff: { handoff: h, review, relPath: svc.relativePath(p, h) },
           },
-          { ...opts, onPlanned: (plan) => svc.recordApplication(h, review, account.id, plan.id) },
+          {
+            ...opts,
+            onPlanned: (plan) => {
+              // The file must still be exactly what was reviewed: it lives in the
+              // repository, so anything (another session, a sync tool) could
+              // have changed it during the confirmations.
+              const now = readFileNoFollow(h.path, 2 * 1024 * 1024);
+              if (sha256(now) !== sha256(review.text))
+                throw securityBlocked(
+                  `Handoff ${h.id} changed after you reviewed it; not applied.`,
+                  `Review it again: devharness handoff apply ${h.id} --project ${p.id}`,
+                );
+              svc.recordApplication(h, review, account.id, plan.id);
+            },
+          },
         );
       },
     ),

@@ -90,13 +90,16 @@ export const ConfigSchema = z
       })
       .strict()
       .default({ claude_code: { executable: null } }),
+    // Informational only: the location is set with DEVHARNESS_HOME (default
+    // ~/.devharness), and the database path is fixed. Values other than the
+    // defaults are rejected so that nobody edits them expecting an effect.
     storage: z
       .object({
         directory: z.string().default('~/.devharness'),
         database: z
-          .string()
-          .refine((p) => !p.startsWith('/') && !p.split(/[\\/]/).includes('..'), {
-            message: 'database must be a relative path inside the DevHarness directory',
+          .literal('data/devharness.db', {
+            message:
+              'storage.database is fixed (data/devharness.db); set the location with DEVHARNESS_HOME',
           })
           .default('data/devharness.db'),
       })
